@@ -30,13 +30,13 @@ Write-Host ""
 $Target = "${BunyaUser}@${BunyaHost}"
 
 # Step 1: Create remote directory structure
-Write-Host "[1/3] Creating remote directory..."
-ssh -i "$SshKey" "$Target" "mkdir -p $RemoteDir/logs $RemoteDir/outputs $RemoteDir/checkpoints $RemoteDir/src"
+Write-Host "[1/4] Creating remote directory..."
+ssh -i "$SshKey" "$Target" "mkdir -p $RemoteDir/logs $RemoteDir/outputs $RemoteDir/checkpoints $RemoteDir/src $RemoteDir/scripts"
 Write-Host "      Created: $RemoteDir"
 
 # Step 2: Upload CSV data
 Write-Host ""
-Write-Host "[2/3] Uploading cleaned_data_merged.csv..."
+Write-Host "[2/4] Uploading cleaned_data_merged.csv..."
 $csvPath = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "cleaned_data_merged.csv"
 
 if (Test-Path $csvPath) {
@@ -46,12 +46,12 @@ if (Test-Path $csvPath) {
     Write-Host "      Uploaded!"
 } else {
     Write-Host "      WARNING: $csvPath not found!"
-    Write-Host "      Place cleaned_data_merged.csv next to the HpcProject folder."
+    Write-Host "      Generate it with:  python scripts/export_for_hpc.py"
 }
 
 # Step 3: Upload pipeline source
 Write-Host ""
-Write-Host "[3/3] Uploading pipeline source code..."
+Write-Host "[3/4] Uploading pipeline source code..."
 $srcDir = Join-Path (Split-Path -Parent $PSScriptRoot) "src"
 
 if (Test-Path $srcDir) {
@@ -65,6 +65,24 @@ if (Test-Path $srcDir) {
 } else {
     Write-Host "      WARNING: src/ directory not found at $srcDir"
 }
+
+# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml)
+Write-Host ""
+Write-Host "[4/4] Uploading job scripts..."
+$scriptNames = @("run_job.slurm", "env_check.py", "smoke_test.py", "extended_test.py",
+                 "Pipeline_libraries_test.py", "setup_conda.sh", "environment.yml")
+$envYmlPath = Join-Path (Split-Path -Parent $PSScriptRoot) "environment.yml"
+foreach ($name in $scriptNames) {
+    if ($name -eq "environment.yml") { $localPath = $envYmlPath }
+    else                              { $localPath = Join-Path $PSScriptRoot $name }
+    if (Test-Path $localPath) {
+        Write-Host "      Uploading: $name"
+        scp -i "$SshKey" "$localPath" "${Target}:${RemoteDir}/scripts/"
+    } else {
+        Write-Host "      WARNING: $name not found (skipped)"
+    }
+}
+Write-Host "      Job scripts uploaded!"
 
 Write-Host ""
 Write-Host "=== DONE ==="

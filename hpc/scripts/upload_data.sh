@@ -16,7 +16,6 @@ SSH_KEY="${SSH_KEY:-$HOME/.ssh/bunya_ed25519}"
 
 # Local files to upload
 LOCAL_CSV="../../cleaned_data_merged.csv"
-LOCAL_NOTEBOOKS="../../*.ipynb"
 
 # Remote scratch path
 REMOTE_SCRATCH="/scratch/user/${BUNYA_USER}/imos_wave"
@@ -34,13 +33,14 @@ echo "Remote: $REMOTE_SCRATCH"
 echo ""
 
 # Step 1: Create remote directory
-echo "[1/3] Creating remote scratch directory..."
-ssh -i "$SSH_KEY" "${BUNYA_USER}@${BUNYA_HOST}" "mkdir -p $REMOTE_SCRATCH"
+echo "[1/4] Creating remote scratch directory..."
+ssh -i "$SSH_KEY" "${BUNYA_USER}@${BUNYA_HOST}" \
+    "mkdir -p $REMOTE_SCRATCH/logs $REMOTE_SCRATCH/outputs $REMOTE_SCRATCH/checkpoints $REMOTE_SCRATCH/src $REMOTE_SCRATCH/scripts"
 echo "      Created: $REMOTE_SCRATCH"
 
 # Step 2: Upload cleaned dataset
 echo ""
-echo "[2/3] Uploading cleaned_data_merged.csv..."
+echo "[2/4] Uploading cleaned_data_merged.csv..."
 if [ -f "$LOCAL_CSV" ]; then
     rsync -avzP -e "ssh -i $SSH_KEY" \
         "$LOCAL_CSV" \
@@ -48,18 +48,40 @@ if [ -f "$LOCAL_CSV" ]; then
     echo "      Uploaded: $(basename $LOCAL_CSV)"
 else
     echo "      WARNING: $LOCAL_CSV not found!"
-    echo "      Place the CSV next to HpcProject/ and try again."
+    echo "      Generate it with:  python scripts/export_for_hpc.py"
 fi
 
-# Step 3: Upload pipeline scripts
+# Step 3: Upload pipeline source
 echo ""
-echo "[3/3] Uploading pipeline source code..."
+echo "[3/4] Uploading pipeline source code..."
 rsync -avzP -e "ssh -i $SSH_KEY" \
     --include="run_pipeline.py" \
     --include="*.py" \
     --exclude="*" \
     "../src/" \
     "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/src/"
+
+# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml)
+echo ""
+echo "[4/4] Uploading job scripts..."
+rsync -avzP -e "ssh -i $SSH_KEY" \
+    --include="run_job.slurm" \
+    --include="env_check.py" \
+    --include="smoke_test.py" \
+    --include="extended_test.py" \
+    --include="Pipeline_libraries_test.py" \
+    --include="setup_conda.sh" \
+    --exclude="*" \
+    "../scripts/" \
+    "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
+
+if [ -f "../environment.yml" ]; then
+    rsync -avzP -e "ssh -i $SSH_KEY" \
+        "../environment.yml" \
+        "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
+else
+    echo "      WARNING: ../environment.yml not found!"
+fi
 
 echo ""
 echo "=== DONE ==="

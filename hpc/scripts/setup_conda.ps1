@@ -41,6 +41,8 @@ Write-Host "      Find yours: ssh $Target 'groups'  and look for 'a_*'"
 Write-Host ""
 
 # Step 1: Upload setup_conda.sh to Bunya
+# (environment.yml is uploaded to scripts/ by upload_data.ps1 — setup_conda.sh
+# prefers it when present)
 Write-Host "[1/3] Uploading setup_conda.sh to Bunya..."
 $localScript = Join-Path $PSScriptRoot "setup_conda.sh"
 if (-not (Test-Path $localScript)) {
@@ -114,7 +116,7 @@ Write-Host "  ssh -i $SshKey $Target"
 Write-Host "  salloc --nodes=1 --ntasks-per-node=1 --cpus-per-task=4 --mem=20G --time=00:30:00 --partition=general --qos=debug --constraint=epyc3 --account=$Account srun --export=PATH,TERM,HOME,LANG --pty /bin/bash -l"
 Write-Host "  module load miniforge/26.1.0-0"
 Write-Host "  source `$ROOTMINIFORGE/etc/profile.d/conda.sh"
-Write-Host "  conda activate /scratch/user/$BunyaUser/conda/envs/imos_wave"
+Write-Host "  conda activate /scratch/user/$BunyaUser/conda/envs/deepseek_env"
 Write-Host "  python --version"
 Write-Host "  python -c 'import torch; print(torch.cuda.is_available())'"
 Write-Host ""

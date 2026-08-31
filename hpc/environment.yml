@@ -1,0 +1,30 @@
+# HPC training environment for the IMOS wave forecasting pipeline (Bunya).
+# Created by hpc/scripts/setup_conda.sh on a compute node — see HPC_GUIDE.md.
+name: deepseek_env
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+dependencies:
+  - python=3.10
+  # Scientific stack
+  - numpy
+  - pandas
+  - scipy
+  - matplotlib
+  - seaborn
+  - scikit-learn
+  - statsmodels
+  # PyTorch (CUDA 12.4 — matches Bunya GPU driver stack)
+  - pytorch
+  - pytorch-cuda=12.4
+  - torchvision
+  - torchaudio
+  # HuggingFace ecosystem (Llama-3.1-8B QLoRA)
+  - transformers
+  - accelerate
+  - peft
+  - bitsandbytes
+  - tokenizers
+  - safetensors
+  - huggingface_hub

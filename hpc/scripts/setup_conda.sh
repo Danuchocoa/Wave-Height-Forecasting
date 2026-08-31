@@ -14,10 +14,16 @@
 # =============================================================================
 set -euo pipefail
 
-ENV_NAME="imos_wave"
+ENV_NAME="deepseek_env"
 SCRATCH="/scratch/user/${USER}"
 ENV_DIR="${SCRATCH}/conda/envs"
 PKG_DIR="${SCRATCH}/conda/pkgs"
+
+# Prefer the declared environment.yml (uploaded alongside this script) — it is
+# the source of truth for the HPC environment.
+ENV_YML="$(dirname "$0")/environment.yml"
+USE_YML=0
+if [ -f "$ENV_YML" ]; then USE_YML=1; fi
 
 echo "=== Bunya Conda Environment Setup ==="
 echo "Host: $(hostname)"
@@ -48,9 +54,15 @@ echo "            Recreate env if needed or backup to /home periodically."
 # Step 3: Create environment with all dependencies at once
 echo ""
 echo "[3/6] Creating conda environment (this may take 5-10 minutes)..."
-conda create --prefix "$ENV_DIR/$ENV_NAME" \
-    python=3.10 \
-    -y
+if [ "$USE_YML" = "1" ]; then
+    echo "      Found $ENV_YML — creating from file"
+    conda env create --prefix "$ENV_DIR/$ENV_NAME" -f "$ENV_YML" -y 2>/dev/null \
+        || conda env update --prefix "$ENV_DIR/$ENV_NAME" -f "$ENV_YML" -y
+else
+    conda create --prefix "$ENV_DIR/$ENV_NAME" \
+        python=3.10 \
+        -y
+fi
 
 # Step 4: Activate
 echo ""
@@ -64,26 +76,30 @@ echo "[5/6] Installing packages..."
 # Prevent ~/.local Python packages from contaminating the environment
 export PYTHONNOUSERSITE=1
 
-# Scientific stack + PyTorch + HF ecosystem — all at once so conda resolves deps correctly
-conda install -y \
-    numpy \
-    pandas \
-    scipy \
-    matplotlib \
-    seaborn \
-    scikit-learn \
-    statsmodels \
-    pytorch \
-    pytorch-cuda=12.4 \
-    torchvision \
-    torchaudio \
-    transformers \
-    accelerate \
-    peft \
-    bitsandbytes \
-    tokenizers \
-    safetensors \
-    -c pytorch -c nvidia -c conda-forge
+if [ "$USE_YML" = "1" ]; then
+    echo "      Packages installed from environment.yml — skipping explicit list"
+else
+    # Scientific stack + PyTorch + HF ecosystem — all at once so conda resolves deps correctly
+    conda install -y \
+        numpy \
+        pandas \
+        scipy \
+        matplotlib \
+        seaborn \
+        scikit-learn \
+        statsmodels \
+        pytorch \
+        pytorch-cuda=12.4 \
+        torchvision \
+        torchaudio \
+        transformers \
+        accelerate \
+        peft \
+        bitsandbytes \
+        tokenizers \
+        safetensors \
+        -c pytorch -c nvidia -c conda-forge
+fi
 
 echo ""
 echo "[6/6] Verifying installation..."

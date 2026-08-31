@@ -55,6 +55,9 @@ mkdir -p "/scratch/user/${USER}/imos_wave/checkpoints"
 # === LOAD CONDA ENVIRONMENT ===
 echo ""
 echo "[1/4] Loading conda environment..."
+# Per HPC_GUIDE: NEVER conda init / no conda in .bashrc — load miniforge explicitly
+module load miniforge/26.1.0-0
+source "$ROOTMINIFORGE/etc/profile.d/conda.sh"
 source ~/.bashrc
 conda activate deepseek_env
 
@@ -107,6 +110,17 @@ srun python src/run_pipeline.py \
     --batch_size 128 \
     --llama_batch_size 4 \
     --hf_token "${HF_TOKEN:-}"
+
+# Predict-only job (after training completes) — swap the srun above for this:
+# srun python src/run_pipeline.py \
+#     --mode predict \
+#     --input "/scratch/user/${USER}/imos_wave/cleaned_data_merged.csv" \
+#     --output "/scratch/user/${USER}/imos_wave/outputs" \
+#     --checkpoint_dir "/scratch/user/${USER}/imos_wave/checkpoints" \
+#     --model gbr
+
+# Single-station regime (reproduces the original single-station pipeline):
+# add:  --station "-19.3 147.62 28"
 
 PIPELINE_EXIT=$?
 

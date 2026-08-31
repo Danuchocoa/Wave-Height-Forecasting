@@ -16,23 +16,37 @@ Then follow the on-screen instructions to copy your public key to Bunya.
 
 ## Step 3: Create Scratch Directory
 ```bash
-ssh bunya "mkdir -p /scratch/user/\$USER/imos_wave/{logs,outputs,checkpoints,src}"
+ssh bunya "mkdir -p /scratch/user/\$USER/imos_wave/{logs,outputs,checkpoints,src,scripts}"
 ```
 
-## Step 4: Upload Data (Windows PowerShell)
+## Step 4: Preprocess & Export Data (local)
+```powershell
+# 1. Merge/dedup the raw IMOS CSVs + generate the EDA report (preserved pipeline)
+python scripts/merge_and_report.py
+
+# 2. Export for the HPC pipeline (validates columns, optional --station filter)
+python scripts/export_for_hpc.py --skip-merge
+```
+This writes `cleaned_data_merged.csv` at the repo root — the file the HPC
+toolchain expects (18-column contract: TIME, WHTH, WHTE, WMSH, WWSH, SWSH,
+WPPE, WWPP, SWPP, WPTH, WPMH, WPTE, WPDI, WWPD, SWPD, DEPTH, LATITUDE, LONGITUDE).
+
+## Step 5: Upload Data (Windows PowerShell)
 ```powershell
 cd HpcProject/
 powershell -ExecutionPolicy Bypass -File scripts/upload_data.ps1 -BunyaUser "your_username"
 ```
-This uploads `cleaned_data_merged.csv` and `src/run_pipeline.py` to `/scratch/user/$USER/imos_wave/` using `scp` (no rsync on Windows).
+This uploads `cleaned_data_merged.csv`, `src/run_pipeline.py` **and** the job
+scripts (`run_job.slurm`, tests, `setup_conda.sh`, `environment.yml`) to
+`/scratch/user/$USER/imos_wave/` using `scp` (no rsync on Windows).
 
-## Step 5: Check Storage Quotas
+## Step 6: Check Storage Quotas
 ```bash
 ssh bunya rquota
 ```
 Ensure you have sufficient space in `/scratch` for the dataset (~65 MB) and model checkpoints (~2-5 GB).
 
-## Step 6: Build Conda Environment (on a compute node)
+## Step 7: Build Conda Environment (on a compute node)
 ```bash
 ssh bunya
 salloc --nodes=1 --ntasks-per-node=1 --cpus-per-task=4 --mem=20G \
@@ -46,23 +60,37 @@ bash scripts/setup_conda.sh
 exit  # leave compute node
 ```
 **CRITICAL:** Build on `epyc3` for portability across all CPU architectures.
+The env is named **`deepseek_env`** and is created from `environment.yml`
+when present (fallback: the explicit package list inside `setup_conda.sh`).
 
-## Step 7: Edit the SLURM Script
+## Step 8: Edit the SLURM Script
 Open `scripts/run_job.slurm` and replace:
-- `CHANGE_ME` with your account string (e.g., `a_uqjdoe1`)
-- Adjust `--gres=gpu:h100:3` if targeting different GPUs:
+- `a_rahimi` with your account string (e.g., `a_uqjdoe1`)
+- Adjust `--gres=gpu:h100:1` if targeting different GPUs:
+  - H100 PCIE (3×80GB): `--gres=gpu:h100:3`
   - L40s (3×48GB): `--gres=gpu:l40s:3`
   - A100 (3×80GB): `--gres=gpu:a100:3`
   - H100 SXM5 (4×80GB): `--gres=gpu:h100:4` (needs `--partition=gpu_sxm --qos=sxm` — approved users only)
+- For the single-station regime, add `--station "-19.3 147.62 28"` to the srun line.
 
-## Step 8: Submit the Job
+## Step 9: Submit the Job
 ```bash
 ssh bunya
 cd /scratch/user/$USER/imos_wave/
 sbatch scripts/run_job.slurm
 ```
 
-## Step 9: Monitor Progress
+Predict-only job (after training has produced checkpoints): swap the srun
+command in `run_job.slurm` for the commented `--mode predict` variant, e.g.:
+```bash
+srun python src/run_pipeline.py --mode predict \
+    --input /scratch/user/$USER/imos_wave/cleaned_data_merged.csv \
+    --output /scratch/user/$USER/imos_wave/outputs \
+    --checkpoint_dir /scratch/user/$USER/imos_wave/checkpoints \
+    --model gbr
+```
+
+## Step 10: Monitor Progress
 ```bash
 squeue --me                          # job status
 tail -f logs/slurm-JOBID.out         # live output
@@ -70,14 +98,20 @@ tail -f outputs/pipeline.log         # pipeline log
 scancel JOBID                        # cancel if needed
 ```
 
-## Step 10: Retrieve Results
+## Step 11: Retrieve Results
 ```bash
 # On your LOCAL machine:
 rsync -avzP -e "ssh -i ~/.ssh/bunya_ed25519" \
     USERNAME@bunya.rcc.uq.edu.au:/scratch/user/USERNAME/imos_wave/outputs/ \
     ./results/
+rsync -avzP -e "ssh -i ~/.ssh/bunya_ed25519" \
+    USERNAME@bunya.rcc.uq.edu.au:/scratch/user/USERNAME/imos_wave/checkpoints/ \
+    ./results/checkpoints/
 ```
-Outputs include: `results.json`, `feature_importance.csv`, `pipeline.log`, model checkpoints.
+`outputs/` contains: `results.json` (incl. per-station metrics + config),
+`predictions.csv` (predict mode), `pipeline.log`.
+`checkpoints/` contains: `fpt_best.pt` / `pllama_best.pt` / `gbr_model.pkl`,
+`scaler.pkl`, `feature_cols.json`, `feature_importance.csv`.
 
 ---
 
@@ -91,6 +125,7 @@ Outputs include: `results.json`, `feature_importance.csv`, `pipeline.log`, model
 | `scancel JOBID` | Cancel a job |
 | `module load miniforge/26.1.0-0` | Load conda |
 | `source $ROOTMINIFORGE/etc/profile.d/conda.sh` | Activate conda shell |
+| `conda activate deepseek_env` | Activate the pipeline env |
 
 ## GPU Selection Guide
 
@@ -110,7 +145,7 @@ Outputs include: `results.json`, `feature_importance.csv`, `pipeline.log`, model
 | CUDA out of memory | Reduce `--llama_batch_size` (default: 4), use L40s instead of H100 |
 | "No such file" on compute node | Paths MUST use `/scratch/user/$USER/`, not `/home` |
 | DUO MFA fails | Wait 1 hour, then retry with 6-digit passcode |
-| Conda env not found | Ensure `conda config --set envs_dirs` points to `/scratch` |
+| Conda env not found | Activate `deepseek_env` after `module load miniforge/26.1.0-0` + `source $ROOTMINIFORGE/etc/profile.d/conda.sh` |
 
 **Support:** rcc-support@uq.edu.au  
 **Docs:** https://github.com/UQ-RCC/hpc-docs
