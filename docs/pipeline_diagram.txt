@@ -1,106 +1,109 @@
+================================================================================
+IMOS WAVE FORECASTING — PIPELINE ARCHITECTURE (post-HPC-migration)
+================================================================================
 
-┌─────────────────────────────────────────────────────────────────────────┐
-│             IMOS WAVE FORECASTING — CLASS-A ACADEMIC PIPELINE           │
-│        Single-Agent Architecture with Patch-LLM Core & Physics Calc     │
-└─────────────────────────────────────────────────────────────────────────┘
+Single source of truth for model execution: hpc/src/run_pipeline.py
+Preprocessing (merge/EDA/cleaning) is preserved in scripts/ and feeds it
+through the export adapter.
 
-  RAW IMOS TELEMETRY (.csv)
-  │  20,791 records, 79 columns, 2020–2025, 2h cadence
-  ▼
-╔═══════════════════════════════════════════════════════════════════════════╗
-║  MODULE 1: src/data/preprocessing.py — DataGuard Tool                   ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  Rule-Based Preprocessing Filter                                  │  ║
-║  │  • Parse time windows (48-step = 4 days @ 2h)                     │  ║
-║  │  • QC filter: keep QC=0,1; drop depth=0 & period=0 artifacts      │  ║
-║  │  • COMPUTE ΔH_t = (WHTE_t − WHTH_t) / WMSH_t                      │  ║
-║  │  • DROP raw WHTE, WMSH (r>0.98 leakage → single spectral ratio)  │  ║
-║  │  • Add sin/cos direction transforms (6 feats)                     │  ║
-║  │  • Add cyclical temporal encoding (hour_sin/cos, doy_sin/cos)     │  ║
-║  │  • Add lagged WHTH (t−1..t−24, 6 lags, SHIFT-BEFORE-USE)         │  ║
-║  │  • Add rolling stats (mean/std/max, SHIFT(1)-before-rolling)      │  ║
-║  │  • Target: WHTH at t+1 (shift(−1), 2h-ahead forecast)             │  ║
-║  │  • Enforce strict causal masking (audit log)                      │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-║  Output: (N_timesteps, 24_features) clean matrix + (N,) target vector   ║
-╚═══════════════════════════════════════════════════════════════════════════╝
-  │
-  ▼
-╔═══════════════════════════════════════════════════════════════════════════╗
-║  MODULE 2: src/models/patch_llm.py — Patch-LLM Core                     ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  Sequence Patcher (NO TEXT TOKENIZATION)                          │  ║
-║  │  • Input: (B, 48_t, 24_f) continuous float matrix                 │  ║
-║  │  • Reshape → (B, 4_patches, 12_t×24_f) = (B, 4, 288)              │  ║
-║  │  • Linear projection: Linear(288 → 768) → GPT-2 hidden space      │  ║
-║  │  • Add learned patch position embeddings                          │  ║
-║  │  • LayerNorm → Dropout(0.1)                                       │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  LoRA-Adapted GPT-2 Backbone (transformers + PEFT)                │  ║
-║  │  • GPT-2-small: 12 layers, 768d, 12 heads, 124M params (FROZEN)   │  ║
-║  │  • LoRA injection: rank=8, alpha=16, target=c_attn (Q/K/V proj)   │  ║
-║  │  • ~300K trainable parameters (0.24% of backbone)                  │  ║
-║  │  • Cyclical Temporal Mask: block-diagonal (12×12 per patch)        │  ║
-║  │    → Within-patch full attention (24h cycles)                      │  ║
-║  │    → Adjacent-patch causal attention (information flow)            │  ║
-║  │    → Distant patches: blocked (prevents washed-out attention)      │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  Prediction Head                                                  │  ║
-║  │  • Weighted pooling over patches (emphasis on recent: 0.1→0.4)     │  ║
-║  │  • Linear(768→256) → GELU → Dropout(0.1) → Linear(256→1)          │  ║
-║  │  • Output: WHTH_raw(t+1) in meters                                │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-╚═══════════════════════════════════════════════════════════════════════════╝
-  │
-  ▼
-╔═══════════════════════════════════════════════════════════════════════════╗
-║  MODULE 3: src/tools/physics_calc.py — Hydrodynamic Validator           ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  External Physics Calculator (5 constraint checks)                │  ║
-║  │                                                                   │  ║
-║  │  Check 1: Wave Steepness                                          │  ║
-║  │    ε = H / L  where L = g·T²/(2π)                                │  ║
-║  │    If ε > 1/7 (Stokes limit)   → VIOLATION (phys. impossible)     │  ║
-║  │    If ε > 0.10                 → WARNING  (near-breaking)         │  ║
-║  │                                                                   │  ║
-║  │  Check 2: Depth-Induced Breaking                                  │  ║
-║  │    H/d ratio. If H > 0.78·d   → VIOLATION (McCowan criterion)     │  ║
-║  │                                                                   │  ║
-║  │  Check 3: Period Bounds                                           │  ║
-║  │    T ∈ [0.5, 30] s. Outside → sensor artifact                     │  ║
-║  │                                                                   │  ║
-║  │  Check 4: ΔH_t Range                                              │  ║
-║  │    ΔH ∈ [0.05, 0.50]. Outside → unusual spectral shape            │  ║
-║  │                                                                   │  ║
-║  │  Check 5: Temporal Smoothness                                     │  ║
-║  │    |ΔWHTH| ≤ 1.5 m/2h. Exceeded → unphysical jump                 │  ║
-║  │                                                                   │  ║
-║  │  Correction: H_corrected = clip(H_raw, 0, min(0.78·d, ε_max·L))  │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-╚═══════════════════════════════════════════════════════════════════════════╝
-  │
-  ▼
-╔═══════════════════════════════════════════════════════════════════════════╗
-║  MODULE 4: src/agent/predict_runner.py — Single-Agent Orchestrator      ║
-║  ┌───────────────────────────────────────────────────────────────────┐  ║
-║  │  for each time window:                                            │  ║
-║  │    1. DataGuard.preprocess(window) → clean features (24 dims)     │  ║
-║  │    2. SequencePatcher.embed(features) → 4 patch tokens (768d)     │  ║
-║  │    3. GPT2_LoRA.forward(patches) → WHTH_raw(t+1)                  │  ║
-║  │    4. HydrodynamicValidator.validate(WHTH_raw) → result            │  ║
-║  │    5. IF result.is_valid: accept WHTH_raw as final                │  ║
-║  │       ELSE: apply physics correction (projection)                  │  ║
-║  │             → optional re-inference with constrained context       │  ║
-║  │             → max 2 attempts                                      │  ║
-║  │    6. Log forecast, violations, correction → audit trail          │  ║
-║  └───────────────────────────────────────────────────────────────────┘  ║
-║  Output: ForecastRun with per-step audit trail                           ║
-╚═══════════════════════════════════════════════════════════════════════════╝
-  │
-  ▼
-  CLEAN DOWNSTREAM FORECAST ASSET
-  • WHTH(t+1) with physics compliance guarantee
-  • Per-prediction violation log
-  • Model comparison: Patch-GPT2 vs GradientBoosting vs Persistence
+--------------------------------------------------------------------------------
+STAGE 1 — PRESERVED PREPROCESSING (local, CPU)
+--------------------------------------------------------------------------------
+
+  raw IMOS CSVs (scripts/IMOS*Wave_time-series*.csv)
+      │
+      ▼
+  [scripts/merge_and_report.py]        concat -> dtype fix -> exact dedup
+      │                                -> near-dup resolution (best QC score)
+      │                                -> sort by TIME
+      ├──> merged_wave_data.csv
+      ├──> merge_summary.txt
+      └──> [scripts/generate_merged_eda.py] -> IMOS_Wave_EDA_Report_Merged.pdf
+                                                 + eda_figures_merged/
+
+  independent EDA:  scripts/eda_report.py, scripts/generate_report.py
+  anomaly cleaning: scripts/step1_llm_cleaning.py -> cleaned_data.csv
+
+--------------------------------------------------------------------------------
+STAGE 2 — EXPORT ADAPTER (scripts/export_for_hpc.py)
+--------------------------------------------------------------------------------
+
+  merged_wave_data.csv
+      │
+      ▼
+  validate 18 required columns (TIME, WHTH, WHTE, WMSH, WWSH, SWSH, WPPE,
+      │      WWPP, SWPP, WPTH, WPMH, WPTE, WPDI, WWPD, SWPD, DEPTH,
+      │      LATITUDE, LONGITUDE) + optional --station "LAT LON [DEPTH]"
+      ▼
+  cleaned_data_merged.csv   (repo root — the HPC input contract)
+
+--------------------------------------------------------------------------------
+STAGE 3 — HPC PIPELINE (hpc/src/run_pipeline.py — train / predict modes)
+--------------------------------------------------------------------------------
+
+  upload:  hpc/scripts/upload_data.*  ->  /scratch/user/$USER/imos_wave/
+  submit:  sbatch hpc/scripts/run_job.slurm   (conda env: deepseek_env)
+
+  --mode train:
+    cleaned_data_merged.csv
+      │
+      ▼
+    load_and_impute()         per-station keys (rounded LAT/LON/DEPTH)
+      │                       per-station-year climatology imputation
+      ▼                        (2011-2014 monthly stats; station's own coords)
+    engineer_features()       PER-STATION blocks: delta_H, dir sin/cos,
+      │                       cyclical time, 6 WHTH lags, causal rolling stats,
+      │                       WHTH_target; + LATITUDE/LONGITUDE features
+      ▼
+    station-aware windows     windows never cross station boundaries
+      │                       (valid_window_starts per block)
+      ▼
+    chronological split       80/10/10 + BUFFER=48 gap (leakage isolation)
+      │
+      ├──> StandardScaler      -> checkpoints/scaler.pkl + feature_cols.json
+      │
+      ├──> Persistence baseline (per-window)
+      ├──> FastPatchTransformer  (48 -> 4 patches -> transformer encoder)
+      ├──> GradientBoosting      (RandomizedSearchCV) -> gbr_model.pkl
+      └──> Llama-3.1-8B + QLoRA  (4-bit NF4, LoRA r=8/a=16 on q/k/v/o)
+              -> pllama_best.pt (trainable-weights-only, resume-compatible)
+      │
+      ▼
+    physics_correct()         non-negativity
+                              Stokes steepness  H <= (1/7) g T^2 / (2 pi)
+                              McCowan breaking  H <= 0.78 * depth
+                              smoothness        |dWHTH| <= 1.5 m / 2h
+                              (real WPPE + DEPTH per sample)
+      │
+      ▼
+    outputs/results.json      per-model RMSE/R2 + per_station + config
+
+  --mode predict:
+    load scaler.pkl + feature_cols.json + model checkpoint (fpt|gbr|llama)
+      -> column-mismatch guard -> per-window forecasts
+      -> physics_correct()
+      -> outputs/predictions.csv (TIME, station, LAT, LON, DEPTH,
+                                  WHTH_pred_raw, WHTH_pred_corrected, n_violations)
+
+--------------------------------------------------------------------------------
+STAGE 4 — RESULTS RETRIEVAL
+--------------------------------------------------------------------------------
+
+  HPC:   /scratch/user/$USER/imos_wave/outputs/     results.json,
+                                                    predictions.csv, pipeline.log
+         /scratch/user/$USER/imos_wave/checkpoints/ *.pt, *.pkl, feature_cols.json
+                                                    feature_importance.csv
+    │
+    │  rsync
+    ▼
+  local: ./results/
+
+================================================================================
+KEY PROPERTIES
+
+  * One code path for training AND prediction (hpc/src/run_pipeline.py)
+  * Multi-station by default; --station "LAT LON [DEPTH]" reproduces the
+    original single-station regime
+  * Station-aware windowing prevents cross-station feature leakage
+  * Fail-fast artifact validation in predict mode (scaler/columns/checkpoint)
+================================================================================
