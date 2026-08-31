@@ -1,0 +1,32 @@
+============================================================
+IMOS Wave Data — Merge Summary
+============================================================
+Generated: 2026-07-09 17:25:59
+
+--- Input Files ---
+  IMOS_-_National_Mooring_Network_-_Wave_time-series (1) (2).csv: 67,547 records, 79 columns
+  IMOS_-_National_Mooring_Network_-_Wave_time-series (2) (1).csv: 70,545 records, 79 columns
+  IMOS_-_National_Mooring_Network_-_Wave_time-series (3).csv: 45,002 records, 79 columns
+  IMOS_-_National_Mooring_Network_-_Wave_time-series(1).csv: 20,791 records, 79 columns
+  IMOS_-_National_Mooring_Network_-_Wave_time-series(2).csv: 20,791 records, 79 columns
+
+--- Merge Results ---
+  Total raw records:        224,676
+  Exact duplicates removed: 0
+  Near-duplicate groups:    41,530
+  Near-duplicate rows resolved: ~64,073
+  Final merged records:     156,679
+  Total removed:            67,997 (30.3%)
+
+--- Deduplication Strategy ---
+  Exact duplicates: dropped via pandas drop_duplicates()
+  Near-duplicates (same TIME/LAT/LON/DEPTH):
+    - Computed quality score = count of _quality_control flags in {0,1}
+    - Kept row with highest quality score per group
+    - Ties broken by first occurrence
+
+--- Data Cleaning Performed ---
+  - TIME column converted to datetime
+  - Empty strings converted to NaN
+  - Rows sorted by TIME
+  - Output: merged_wave_data.csv

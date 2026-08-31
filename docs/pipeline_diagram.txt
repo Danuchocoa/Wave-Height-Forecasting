@@ -1,0 +1,106 @@
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│             IMOS WAVE FORECASTING — CLASS-A ACADEMIC PIPELINE           │
+│        Single-Agent Architecture with Patch-LLM Core & Physics Calc     │
+└─────────────────────────────────────────────────────────────────────────┘
+
+  RAW IMOS TELEMETRY (.csv)
+  │  20,791 records, 79 columns, 2020–2025, 2h cadence
+  ▼
+╔═══════════════════════════════════════════════════════════════════════════╗
+║  MODULE 1: src/data/preprocessing.py — DataGuard Tool                   ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  Rule-Based Preprocessing Filter                                  │  ║
+║  │  • Parse time windows (48-step = 4 days @ 2h)                     │  ║
+║  │  • QC filter: keep QC=0,1; drop depth=0 & period=0 artifacts      │  ║
+║  │  • COMPUTE ΔH_t = (WHTE_t − WHTH_t) / WMSH_t                      │  ║
+║  │  • DROP raw WHTE, WMSH (r>0.98 leakage → single spectral ratio)  │  ║
+║  │  • Add sin/cos direction transforms (6 feats)                     │  ║
+║  │  • Add cyclical temporal encoding (hour_sin/cos, doy_sin/cos)     │  ║
+║  │  • Add lagged WHTH (t−1..t−24, 6 lags, SHIFT-BEFORE-USE)         │  ║
+║  │  • Add rolling stats (mean/std/max, SHIFT(1)-before-rolling)      │  ║
+║  │  • Target: WHTH at t+1 (shift(−1), 2h-ahead forecast)             │  ║
+║  │  • Enforce strict causal masking (audit log)                      │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+║  Output: (N_timesteps, 24_features) clean matrix + (N,) target vector   ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+  │
+  ▼
+╔═══════════════════════════════════════════════════════════════════════════╗
+║  MODULE 2: src/models/patch_llm.py — Patch-LLM Core                     ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  Sequence Patcher (NO TEXT TOKENIZATION)                          │  ║
+║  │  • Input: (B, 48_t, 24_f) continuous float matrix                 │  ║
+║  │  • Reshape → (B, 4_patches, 12_t×24_f) = (B, 4, 288)              │  ║
+║  │  • Linear projection: Linear(288 → 768) → GPT-2 hidden space      │  ║
+║  │  • Add learned patch position embeddings                          │  ║
+║  │  • LayerNorm → Dropout(0.1)                                       │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  LoRA-Adapted GPT-2 Backbone (transformers + PEFT)                │  ║
+║  │  • GPT-2-small: 12 layers, 768d, 12 heads, 124M params (FROZEN)   │  ║
+║  │  • LoRA injection: rank=8, alpha=16, target=c_attn (Q/K/V proj)   │  ║
+║  │  • ~300K trainable parameters (0.24% of backbone)                  │  ║
+║  │  • Cyclical Temporal Mask: block-diagonal (12×12 per patch)        │  ║
+║  │    → Within-patch full attention (24h cycles)                      │  ║
+║  │    → Adjacent-patch causal attention (information flow)            │  ║
+║  │    → Distant patches: blocked (prevents washed-out attention)      │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  Prediction Head                                                  │  ║
+║  │  • Weighted pooling over patches (emphasis on recent: 0.1→0.4)     │  ║
+║  │  • Linear(768→256) → GELU → Dropout(0.1) → Linear(256→1)          │  ║
+║  │  • Output: WHTH_raw(t+1) in meters                                │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+  │
+  ▼
+╔═══════════════════════════════════════════════════════════════════════════╗
+║  MODULE 3: src/tools/physics_calc.py — Hydrodynamic Validator           ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  External Physics Calculator (5 constraint checks)                │  ║
+║  │                                                                   │  ║
+║  │  Check 1: Wave Steepness                                          │  ║
+║  │    ε = H / L  where L = g·T²/(2π)                                │  ║
+║  │    If ε > 1/7 (Stokes limit)   → VIOLATION (phys. impossible)     │  ║
+║  │    If ε > 0.10                 → WARNING  (near-breaking)         │  ║
+║  │                                                                   │  ║
+║  │  Check 2: Depth-Induced Breaking                                  │  ║
+║  │    H/d ratio. If H > 0.78·d   → VIOLATION (McCowan criterion)     │  ║
+║  │                                                                   │  ║
+║  │  Check 3: Period Bounds                                           │  ║
+║  │    T ∈ [0.5, 30] s. Outside → sensor artifact                     │  ║
+║  │                                                                   │  ║
+║  │  Check 4: ΔH_t Range                                              │  ║
+║  │    ΔH ∈ [0.05, 0.50]. Outside → unusual spectral shape            │  ║
+║  │                                                                   │  ║
+║  │  Check 5: Temporal Smoothness                                     │  ║
+║  │    |ΔWHTH| ≤ 1.5 m/2h. Exceeded → unphysical jump                 │  ║
+║  │                                                                   │  ║
+║  │  Correction: H_corrected = clip(H_raw, 0, min(0.78·d, ε_max·L))  │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+  │
+  ▼
+╔═══════════════════════════════════════════════════════════════════════════╗
+║  MODULE 4: src/agent/predict_runner.py — Single-Agent Orchestrator      ║
+║  ┌───────────────────────────────────────────────────────────────────┐  ║
+║  │  for each time window:                                            │  ║
+║  │    1. DataGuard.preprocess(window) → clean features (24 dims)     │  ║
+║  │    2. SequencePatcher.embed(features) → 4 patch tokens (768d)     │  ║
+║  │    3. GPT2_LoRA.forward(patches) → WHTH_raw(t+1)                  │  ║
+║  │    4. HydrodynamicValidator.validate(WHTH_raw) → result            │  ║
+║  │    5. IF result.is_valid: accept WHTH_raw as final                │  ║
+║  │       ELSE: apply physics correction (projection)                  │  ║
+║  │             → optional re-inference with constrained context       │  ║
+║  │             → max 2 attempts                                      │  ║
+║  │    6. Log forecast, violations, correction → audit trail          │  ║
+║  └───────────────────────────────────────────────────────────────────┘  ║
+║  Output: ForecastRun with per-step audit trail                           ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+  │
+  ▼
+  CLEAN DOWNSTREAM FORECAST ASSET
+  • WHTH(t+1) with physics compliance guarantee
+  • Per-prediction violation log
+  • Model comparison: Patch-GPT2 vs GradientBoosting vs Persistence

@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Data & artifacts (kept out of the repo — available on request)
+*.csv
+*.h5
+*.parquet
+*.nc
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Reports & figures
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# Runtime outputs
+logs/
+outputs/
+checkpoints/
+run_outputs/
+*.log
+.cache/
+
+# Secrets & environment
+.env
+.env.*
+*.pem
+*.key
+
+# IDE / OS
+.claude/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Virtual envs
+.venv/
+venv/

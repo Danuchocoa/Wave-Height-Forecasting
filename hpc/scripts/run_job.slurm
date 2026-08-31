@@ -1,0 +1,127 @@
+#!/bin/bash --login
+# =============================================================================
+# run_job.slurm — Submit WHTH prediction pipeline on Bunya HPC
+#
+# Submit with: sbatch scripts/run_job.slurm
+# Monitor with: squeue --me
+# Cancel with:  scancel JOBID
+#
+# Sources (all from Bunya-User-Guide.md):
+#   - Partition gpu_cuda: H100 PCIE (3×80GB), L40s (3×48GB)
+#   - QoS gpu: 1 week walltime, 256 CPUs, 2T mem, 4 GPUs max
+#   - --gres=gpu:h100:3 requests 3× H100 PCIE (80GB each)
+#   - --account=a_... (find yours with: groups)
+#   - --constraint=epyc3 for maximum CPU compatibility
+#   - Jobs MUST run from /scratch/user/$USER
+#
+# GPU NOTES:
+#   - H100 PCIE: 3 GPUs × 80GB → use --gres=gpu:h100:3
+#   - L40s:      3 GPUs × 48GB → use --gres=gpu:l40s:3
+#   - A100:      3 GPUs × 80GB → use --gres=gpu:a100:3
+#   - H100 SXM5: 4 GPUs × 80GB → requires QoS=sxm (approved users only)
+#     → --partition=gpu_sxm --qos=sxm --gres=gpu:h100:4
+# =============================================================================
+
+# === SLURM DIRECTIVES ===
+#SBATCH --job-name=whth_predict
+#SBATCH --output=/scratch/user/%u/imos_wave/logs/slurm-%j.out
+#SBATCH --error=/scratch/user/%u/imos_wave/logs/slurm-%j.err
+#SBATCH --partition=gpu_cuda
+#SBATCH --qos=gpu
+#SBATCH --gres=gpu:h100:1
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=500G
+#SBATCH --time=4-00:00:00
+#SBATCH --account=a_rahimi
+
+# === JOB SETUP ===
+echo "============================================"
+echo "IMOS WHTH Prediction Pipeline"
+echo "============================================"
+echo "Job ID:      $SLURM_JOB_ID"
+echo "Node:        $(hostname)"
+echo "Partition:   $SLURM_JOB_PARTITION"
+echo "GPUs:        $SLURM_GPUS_ON_NODE"
+echo "Start:       $(date)"
+echo "============================================"
+
+# Create log directory
+mkdir -p "/scratch/user/${USER}/imos_wave/logs"
+mkdir -p "/scratch/user/${USER}/imos_wave/outputs"
+mkdir -p "/scratch/user/${USER}/imos_wave/checkpoints"
+
+# === LOAD CONDA ENVIRONMENT ===
+echo ""
+echo "[1/4] Loading conda environment..."
+source ~/.bashrc
+conda activate deepseek_env
+
+# Install HF packages if missing (one-time, cached after first run)
+# Install all required packages if missing (cached after first run)
+pip install --quiet \
+    numpy pandas scipy matplotlib seaborn scikit-learn statsmodels \
+    transformers accelerate peft bitsandbytes tokenizers safetensors \
+    2>&1 | tail -1
+
+echo "      Python: $(which python)"
+echo "      Python version: $(python --version)"
+echo "      Pandas: $(python -c 'import pandas; print(pandas.__version__)')"
+echo "      PyTorch: $(python -c 'import torch; print(torch.__version__)')"
+echo "      CUDA: $(python -c 'import torch; print(torch.cuda.is_available())')"
+python -c 'import torch; print(f"      GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")' 2>/dev/null || true
+
+# === SET ENVIRONMENT VARIABLES ===
+export CUDA_LAUNCH_BLOCKING=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export HF_HOME="/scratch/user/${USER}/imos_wave/.cache/huggingface"
+export HF_TOKEN="${HF_TOKEN:-YOUR_HF_TOKEN}"   # NEVER commit a real token; set env var or edit locally
+export TMPDIR="/scratch/user/${USER}/imos_wave/tmp"
+mkdir -p "$HF_HOME" "$TMPDIR"
+
+# Verify HF token works before spending GPU time on Llama
+echo "      Verifying HF token..."
+python -c "
+from huggingface_hub import HfApi
+api = HfApi()
+try:
+    api.whoami(token='$HF_TOKEN')
+    print('      HF token: [OK]')
+except Exception as e:
+    print(f'      HF token: [FAIL] {e}')
+    print('      Llama-3.1-8B will be SKIPPED')
+" 2>&1
+
+# === RUN PIPELINE ===
+echo ""
+echo "[2/4] Running WHTH prediction pipeline..."
+cd "/scratch/user/${USER}/imos_wave"
+
+srun python src/run_pipeline.py \
+    --input "/scratch/user/${USER}/imos_wave/cleaned_data_merged.csv" \
+    --output "/scratch/user/${USER}/imos_wave/outputs" \
+    --checkpoint_dir "/scratch/user/${USER}/imos_wave/checkpoints" \
+    --model all \
+    --epochs 80 \
+    --batch_size 128 \
+    --llama_batch_size 4 \
+    --hf_token "${HF_TOKEN:-}"
+
+PIPELINE_EXIT=$?
+
+# === FINAL REPORT ===
+echo ""
+echo "[3/4] Pipeline exit code: $PIPELINE_EXIT"
+echo "[4/4] Job finished: $(date)"
+
+# List outputs
+echo ""
+echo "Outputs:"
+ls -lh "/scratch/user/${USER}/imos_wave/outputs/" 2>/dev/null || echo "  (none)"
+
+echo ""
+echo "============================================"
+echo "JOB COMPLETE"
+echo "============================================"
+exit $PIPELINE_EXIT
