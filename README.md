@@ -69,6 +69,7 @@ a single HPC pipeline (`hpc/`), fed by the preprocessing toolchain in `scripts/`
 ├── hpc/                     # HPC pipeline (single source of truth for models)
 │   ├── HPC_GUIDE.md         #   verified Bunya cluster facts (storage, SLURM, conda)
 │   ├── DEPLOYMENT_CHECKLIST.md
+│   ├── PIPELINE_STEPS.md    #   step-by-step reference for run_pipeline.py
 │   ├── environment.yml      #   conda env deepseek_env (PyTorch CUDA 12.4 + HF stack)
 │   ├── scripts/             #   slurm, setup, upload, env-check, smoke tests
 │   └── src/run_pipeline.py  #   production pipeline runner (train + predict modes)
@@ -134,7 +135,9 @@ The pipeline trains on **all stations** by default (67 in the merged dataset):
 
 ## HPC Quickstart (Bunya)
 
-See [hpc/HPC_GUIDE.md](hpc/HPC_GUIDE.md) and [hpc/DEPLOYMENT_CHECKLIST.md](hpc/DEPLOYMENT_CHECKLIST.md).
+See [hpc/HPC_GUIDE.md](hpc/HPC_GUIDE.md), [hpc/DEPLOYMENT_CHECKLIST.md](hpc/DEPLOYMENT_CHECKLIST.md),
+and [hpc/PIPELINE_STEPS.md](hpc/PIPELINE_STEPS.md) (step-by-step reference:
+data loading → feature engineering → physics correction → models → main).
 Summary:
 
 ```bash
