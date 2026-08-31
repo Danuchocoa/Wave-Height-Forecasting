@@ -115,6 +115,7 @@ merged["TIME"] = pd.to_datetime(merged["TIME"], errors="coerce")
 dup_mask = merged.duplicated(subset=dup_keys, keep=False)
 dup_groups = merged[dup_mask].groupby(dup_keys)
 n_conflict_groups = dup_groups.ngroups
+n_conflicts = 0
 print(f"Near-duplicate groups (same TIME/LAT/LON/DEPTH): {n_conflict_groups:,}")
 
 if n_conflict_groups > 0:

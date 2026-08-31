@@ -1,0 +1,15 @@
+# Local preprocessing/EDA environment (repo-root tools: scripts/, adapter).
+# Install with:  pip install -r requirements.txt
+#
+# The HPC training environment is defined separately in hpc/environment.yml
+# (conda env name: deepseek_env — built on a Bunya compute node by
+# hpc/scripts/setup_conda.sh).
+numpy
+pandas
+scipy
+matplotlib
+seaborn
+scikit-learn
+statsmodels
+reportlab
+torch
