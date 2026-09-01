@@ -94,24 +94,24 @@ for label, path in files.items():
         files_ok = False
 
 # ── 6. Data integrity ────────────────────────────────────────────
-print(f"\n[ 6] Data integrity:")
+# P5: sample only (nrows) — this runs on the LOGIN NODE where heavy pandas
+# processes get killed; the full-data checks live in smoke_test.py (run under
+# a general/debug salloc).
+print(f"\n[ 6] Data integrity (sampled):")
 csv_path = f"{SCRATCH}/cleaned_data_merged.csv"
 if os.path.exists(csv_path):
     import pandas as pd
-    df = pd.read_csv(csv_path, nrows=5)
+    df = pd.read_csv(csv_path, nrows=5000, low_memory=False, na_values=[""])
     required_cols = ["TIME", "WHTH", "WHTE", "WMSH", "WWSH", "WPPE", "DEPTH"]
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
         print(f"      [FAIL] Missing columns: {missing}")
         data_ok = False
     else:
-        print(f"      [OK] All {len(required_cols)} required columns present")
-        # Quick dtype check
-        full_df = pd.read_csv(csv_path, low_memory=False, na_values=[""])
-        total = len(full_df)
-        whth_ok = full_df["WHTH"].notna().sum()
-        print(f"      Total records: {total:,}")
-        print(f"      WHTH non-null: {whth_ok:,} ({100*whth_ok/total:.1f}%)")
+        print(f"      [OK] All {len(required_cols)} required columns present (sampled 5,000 rows)")
+        whth_ok = df["WHTH"].notna().sum()
+        print(f"      Sampled rows: {len(df):,}")
+        print(f"      WHTH non-null (sample): {whth_ok:,} ({100*whth_ok/len(df):.1f}%)")
         data_ok = True
 else:
     data_ok = False

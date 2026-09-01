@@ -9,18 +9,20 @@
 # Sources (all from Bunya-User-Guide.md):
 #   - Partition gpu_cuda: H100 PCIE (3×80GB), L40s (3×48GB)
 #   - QoS gpu: 1 week walltime, 256 CPUs, 2T mem, 4 GPUs max
-#   - --gres=gpu:h100:3 requests 3× H100 PCIE (80GB each)
 #   - --account=a_... (find yours with: groups)
 #   - --constraint=epyc3 for maximum CPU compatibility
 #   - Jobs MUST run from /scratch/user/$USER
 #
-# GPU NOTES:
-#   - H100 PCIE: 3 GPUs × 80GB → use --gres=gpu:h100:3
-#   - L40s:      3 GPUs × 48GB → use --gres=gpu:l40s:3
-#   - A100:      3 GPUs × 80GB → use --gres=gpu:a100:3
-#   - H100 SXM5: 4 GPUs × 80GB → requires QoS=sxm (approved users only)
-#     → --partition=gpu_sxm --qos=sxm --gres=gpu:h100:4
+# GPU NOTES (P2: the pipeline is SINGLE-GPU — device_map={"":0}, one process.
+# Request exactly 1 GPU; the node-local GPU counts below are cluster facts):
+#   - H100 PCIE nodes have 3 × 80GB; the job uses 1 → --gres=gpu:h100:1
+#   - L40s: 3 × 48GB per node → --gres=gpu:l40s:1
+#   - A100: 3 or 2 × 80GB → --gres=gpu:a100:1
+#   - H100 SXM5: requires QoS=sxm (approved users only) → --gres=gpu:h100:1
 # =============================================================================
+
+# R4: fail fast on any setup error instead of running under the wrong Python
+set -euo pipefail
 
 # === SLURM DIRECTIVES ===
 #SBATCH --job-name=whth_predict
@@ -35,6 +37,11 @@
 #SBATCH --mem=500G
 #SBATCH --time=4-00:00:00
 #SBATCH --account=a_rahimi
+# O3: requeue on preemption (safe: checkpoints are atomic and resume-capable)
+#SBATCH --requeue
+# Failure notifications — uncomment and set your email:
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=your.email@uq.edu.au
 
 # === JOB SETUP ===
 echo "============================================"
@@ -61,12 +68,10 @@ source "$ROOTMINIFORGE/etc/profile.d/conda.sh"
 source ~/.bashrc
 conda activate deepseek_env
 
-# Install HF packages if missing (one-time, cached after first run)
-# Install all required packages if missing (cached after first run)
-pip install --quiet \
-    numpy pandas scipy matplotlib seaborn scikit-learn statsmodels \
-    transformers accelerate peft bitsandbytes tokenizers safetensors \
-    2>&1 | tail -1
+# R4: the environment is built once by setup_conda.sh from hpc/environment.yml —
+# NO in-job pip install (silent version drift). Assert the stack is importable
+# and fail fast (set -e) if the activation picked up the wrong Python.
+python -c "import torch, numpy, pandas, sklearn; print('      env imports: OK')"
 
 echo "      Python: $(which python)"
 echo "      Python version: $(python --version)"

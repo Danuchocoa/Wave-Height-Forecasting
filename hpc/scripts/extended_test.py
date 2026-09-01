@@ -14,7 +14,8 @@ warnings.filterwarnings("ignore")
 import numpy as np
 import pandas as pd
 
-SCRATCH = f"/scratch/user/{os.environ['USER']}/imos_wave"
+# M4: portable scratch root (CI/local can point at a temp dir)
+SCRATCH = os.environ.get("IMOS_SCRATCH", f"/scratch/user/{os.environ.get('USER', 'unknown')}/imos_wave")
 sys.path.insert(0, f"{SCRATCH}/src")
 
 from run_pipeline import (

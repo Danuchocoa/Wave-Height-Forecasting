@@ -106,12 +106,12 @@ Software built on `epyc4` will NOT run on `epyc3`.
 *Source: [Bunya-User-Guide.md § Hardware](https://github.com/UQ-RCC/hpc-docs/blob/main/guides/Bunya-User-Guide.md)*  
 *Source: [BunyaResourceDistribution](https://github.com/UQ-RCC/hpc-docs/blob/main/guides/BunyaResourceDistribution.md)*
 
-### Example SLURM Script (H100 PCIE, 3 GPUs)
+### Example SLURM Script (H100 PCIE, single GPU)
 ```bash
 #!/bin/bash --login
 #SBATCH --partition=gpu_cuda
 #SBATCH --qos=gpu
-#SBATCH --gres=gpu:h100:3
+#SBATCH --gres=gpu:h100:1   # the pipeline is single-GPU (device_map={"":0})
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=16

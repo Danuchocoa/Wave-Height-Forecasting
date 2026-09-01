@@ -66,12 +66,13 @@ when present (fallback: the explicit package list inside `setup_conda.sh`).
 ## Step 8: Edit the SLURM Script
 Open `scripts/run_job.slurm` and replace:
 - `a_rahimi` with your account string (e.g., `a_uqjdoe1`)
-- Adjust `--gres=gpu:h100:1` if targeting different GPUs:
-  - H100 PCIE (3×80GB): `--gres=gpu:h100:3`
-  - L40s (3×48GB): `--gres=gpu:l40s:3`
-  - A100 (3×80GB): `--gres=gpu:a100:3`
-  - H100 SXM5 (4×80GB): `--gres=gpu:h100:4` (needs `--partition=gpu_sxm --qos=sxm` — approved users only)
-- For the single-station regime, add `--station "-19.3 147.62 28"` to the srun line.
+- Uncomment `--mail-type`/`--mail-user` to get failure notifications
+- The pipeline is **single-GPU** — keep `--gres=gpu:h100:1` (or swap the GPU
+  type, still ×1: `gpu:l40s:1`, `gpu:a100:1`, `gpu:h100:1` with
+  `--partition=gpu_sxm --qos=sxm` for SXM5 — approved users only)
+- For the single-mooring regime, add `--station "-19.3 147.62 28"` to the srun line.
+- The job is safe to requeue (`--requeue` is set): checkpoints are atomic and
+  training resumes from `fpt_epoch.pt` / `pllama_best.pt`.
 
 ## Step 9: Submit the Job
 ```bash
