@@ -1,0 +1,15 @@
+# Reporting-system extras on top of requirements.txt (hpc/reporting/).
+# Installed into the same env:  pip install -r requirements-report.txt
+#
+# NOTE: tikzplotlib is deliberately NOT used — it is incompatible with modern
+# matplotlib (>=3.8) and numpy 2 (removed common_texification, legendHandles,
+# np.float_, ...). The reporting module ships its own minimal matplotlib ->
+# PGFPlots converter (hpc/reporting/pgf_writer.py) that needs no LaTeX at
+# generation time. Vector plots (line/scatter/bar/hist) become real PGFPlots
+# code; raster plots (heatmaps/images) become \includegraphics wrappers.
+pyyaml>=6.0
+psutil>=5.9
+# networkx and Pillow are already part of the base scientific stack here;
+# declare them for completeness on a fresh Bunya build:
+networkx>=3.0
+Pillow>=9.0

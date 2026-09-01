@@ -1,0 +1,68 @@
+# =============================================================================
+# report_config.yaml — configuration for the reporting system (hpc/reporting/)
+# Used by: python -m hpc.reporting.generate_report --config config/report_config.yaml
+# =============================================================================
+
+# --- Inputs ---------------------------------------------------------------
+data:
+  csv: "datasets/cleaned_data_merged.csv"     # dataset for all analyses
+  results_dir: "reports/_experiment"          # experiment outputs (results.json,
+                                              #   predictions_*.csv, pipeline.log)
+  checkpoint_dir: "reports/_experiment/checkpoints"
+  # If the experiment has not been run yet, generate_report trains it first
+  # (respecting `experiment` below).
+  model_prediction_files:                    # train-mode outputs from run_pipeline
+    fpt: "predictions_FastPatchTransformer.csv"
+    gbr: "predictions_GradientBoosting.csv"
+    llama: "predictions_Llama-3.1-8B+LoRA.csv"
+
+experiment:
+  auto_run: true               # run the pipeline experiment when results are missing
+  models: "gbr,fpt"            # CPU-safe set; add llama on Bunya GPU
+  epochs: 30                   # small but credible for report figures
+  extra_args: ["--batch_size", "128"]
+  quick: false                 # --quick: synthetic 3-mooring subset (CI/dev)
+
+# --- Output ---------------------------------------------------------------
+output:
+  root: "reports"
+  dpi: 300                     # PNG target DPI
+  figsize_base: [6.4, 4.8]     # matplotlib default figure size (inches)
+  max_points_per_line: 4000    # downsample vector exports to keep .tex small
+  max_scatter_points: 15000    # downsample scatter data
+  overwrite: false             # hash-cache: skip up-to-date figures unless --force
+
+# --- Categories (toggle per section) ---------------------------------------
+categories:
+  "01_data": true
+  "02_preprocessing": true
+  "03_training": true
+  "04_evaluation": true
+  "05_comparison": true
+  "06_explainability": true
+  "07_hpc": true
+  "08_hyperparameters": true
+  "09_summary": true
+  diagrams: true
+
+# --- Execution ---------------------------------------------------------------
+execution:
+  jobs: 8                      # parallel figure workers (min(8, cpu-2) default)
+  fail_fast: false             # log + skip failed plots, never halt the batch
+  cache: true                  # hash-based incremental caching
+
+# --- Style ------------------------------------------------------------------
+style:
+  palette: "tab10"             # seaborn/matplotlib palette name
+  context: "paper"             # seaborn plotting context
+  font: "DejaVu Sans"          # guaranteed on Linux HPC
+  grid_alpha: 0.3
+  seed: 42
+
+# --- Auto-discovery ----------------------------------------------------------
+auto_discovery:
+  enabled: true
+  vif_threshold: 10.0
+  drift_bins: 10               # PSI binning between consecutive deployments
+  adf_pvalue: 0.05
+  high_d_features: 20          # triggers PCA / t-SNE groups

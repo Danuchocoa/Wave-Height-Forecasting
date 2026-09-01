@@ -1,0 +1,59 @@
+# =============================================================================
+# report_config_hpc.yaml — HPC configuration for the reporting system.
+# Used by the final slurm job on Bunya:
+#   export SCRATCH_IMOS=/scratch/user/$USER/imos_wave
+#   python -m hpc.reporting.generate_report --config config/report_config_hpc.yaml --profile
+#
+# Paths use $SCRATCH_IMOS (expanded by the reporting system at load time).
+# The experiment is NOT re-run here: run_job.slurm trains the full pipeline
+# first (--model all, 80 epochs, whole dataset), and this config reads its
+# results.json / predictions_*.csv / checkpoints.
+# =============================================================================
+
+data:
+  csv: "$SCRATCH_IMOS/cleaned_data_merged.csv"
+  results_dir: "$SCRATCH_IMOS/outputs"
+  checkpoint_dir: "$SCRATCH_IMOS/checkpoints"
+  model_prediction_files:
+    fpt: "predictions_FastPatchTransformer.csv"
+    gbr: "predictions_GradientBoosting.csv"
+    llama: "predictions_Llama-3.1-8B+LoRA.csv"
+
+experiment:
+  auto_run: false            # the slurm job has already trained on the FULL dataset
+
+output:
+  root: "$SCRATCH_IMOS/reports"
+  dpi: 300
+  max_points_per_line: 4000
+  max_scatter_points: 15000
+
+categories:
+  "01_data": true
+  "02_preprocessing": true
+  "03_training": true
+  "04_evaluation": true
+  "05_comparison": true
+  "06_explainability": true
+  "07_hpc": true
+  "08_hyperparameters": true
+  "09_summary": true
+  diagrams: true
+
+execution:
+  jobs: 16                   # Bunya GPU node has 16 CPUs requested
+  fail_fast: false
+  cache: true
+
+style:
+  palette: "tab10"
+  context: "paper"
+  font: "DejaVu Sans"
+  seed: 42
+
+auto_discovery:
+  enabled: true
+  vif_threshold: 10.0
+  drift_bins: 10
+  adf_pvalue: 0.05
+  high_d_features: 20
