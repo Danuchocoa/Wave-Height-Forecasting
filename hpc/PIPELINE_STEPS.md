@@ -23,16 +23,20 @@ impute_max_gap=12, no_qc_filter=False)`
 2. **QC filtering** (v2.1): rows with `WHTH_quality_control ∈ {2,3,4}`
    (bad / probably bad / raw) are dropped and counted; disable with
    `--no-qc-filter`.
-3. **Mooring identity** — `assign_moorings()` (v2.1): complete-linkage
-   clustering (`fclusterdata`, `MOORING_TOL_DEG = 0.01°` ≈ 1 km) of rounded
-   3-dp coordinate pairs merges GPS micro-variants (deployment drift) into
-   physical moorings. `station_key` is the int mooring id; `station_label`
-   is `m{id}_{lat:.3f}_{lon:.3f}`. **DEPTH is not part of identity** — it is
-   a time-varying measurement and stays a feature. The mooring table (id,
+3. **Mooring identity** — `assign_moorings()` (v2.1, shared module
+   `hpc/src/moorings.py`): complete-linkage clustering (`fclusterdata`,
+   `MOORING_TOL_DEG = 0.01°` ≈ 1 km) of rounded 3-dp coordinate pairs merges
+   GPS micro-variants (deployment drift) into physical moorings.
+   `station_key` is the int mooring id; `station_label` is
+   `m{id}_{lat:.3f}_{lon:.3f}`. **DEPTH is not part of identity** — it is a
+   time-varying measurement and stays a feature. The mooring table (id,
    centroid, rows, WHTH coverage) is logged so the grouping is auditable.
    - Rows with NaN coordinates → `no_coords` sentinel.
    - The merged dataset clusters into 7 moorings; 3 of them (southern QLD)
      have zero WHTH records and contribute nothing to training.
+4. **Duplicate removal** (v2.2): duplicate (TIME, mooring) rows — caused by
+   coordinate rounding collapsing distinct deployments — are dropped before
+   resampling, keeping the best-QC row.
 4. **Optional `--station "LAT LON [DEPTH]"` filter**: maps the given point
    through the same clustering (DEPTH argument accepted but ignored, with a
    NOTE); exits with the available mooring list if nothing matches.
@@ -65,7 +69,8 @@ boundaries, then concatenates blocks in station-major order. Per block:
    `delta_H = ((WHTE - WHTH) / WMSH).clip(-0.5, 2.0)`; falls back to the
    constant `0.3077` if WHTE/WMSH are absent. WHTE/WMSH are then dropped
    (collinearity/leakage isolation).
-3. **Direction features** — sin/cos of `WPDI, WWPD, SWPD`.
+3. **Direction features** — sin/cos of `WPDI, WWPD, SWPD` plus binary
+   `*_present` flags (v2.2) so "missing direction" is not encoded as north.
 4. **Temporal features** — `hour_sin/cos`, `doy_sin/cos` (cyclical).
 5. **Lags** — `WHTH_lag{1,2,3,6,12,24}`.
 6. **Rolling statistics** (causal: `shift(1)` before `rolling`):
@@ -149,11 +154,14 @@ Lightweight CPU/GPU-friendly transformer for continuous sequences.
 - **Hyperparameter search:** `RandomizedSearchCV` over
   `n_estimators {300,500,700}`, `max_depth {4,5,7}`,
   `learning_rate {0.01,0.03,0.05}`, `subsample {0.7,0.8,1.0}`,
-  `min_samples_leaf {5,10,20}` — 15 iterations, 3-fold CV,
+  `min_samples_leaf {5,10,20}` — 15 iterations, **TimeSeriesSplit**
+  3-fold CV (v2.2: no future→past validation leakage),
   `neg_root_mean_squared_error`, seed 42.
-- **Prediction style:** per **row** (not per window) — the model predicts
-  every feature row; physics correction is applied per row with that row's
-  WPPE/DEPTH/`whth_current`.
+- **Prediction style:** per **row** — the model predicts every feature row;
+  physics correction is applied per row with that row's
+  WPPE/DEPTH/`whth_current`. Headline metrics are reported on the **window
+  target rows** (same basis as FPT/Llama/Persistence, v2.2); the row-wise
+  RMSE/R2 are logged as a secondary line.
 - **Artifacts:** `gbr_model.pkl` (joblib — persisted for predict mode;
   the original code never saved the GBR model) and
   `feature_importance.csv` (feature importances, sorted descending) in
@@ -235,6 +243,11 @@ and predict) — `train_llama(...)`
 --epochs N                 FPT ceiling (train); Llama ceiling (train)
 --batch_size N             FPT batch size
 --llama_batch_size N       Llama batch size
+--seed N                   training RNG seed (default 42)
+--config FILE.json         hyperparameter overlay (epochs, batch sizes,
+                           impute_max_gap, seed, split, buffer); CLI wins
+--predict-from ISO         predict mode: keep windows forecasting on/after
+                           this timestamp (rolling forecasts)
 --hf_token TOKEN           HuggingFace token (Llama only — prefer the
                            HF_TOKEN env var; never on a SLURM command line)
 ```

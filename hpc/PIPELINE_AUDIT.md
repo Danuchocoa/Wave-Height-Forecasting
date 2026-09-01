@@ -332,6 +332,15 @@ AFTER the v2.1 fixes (same file, same venv):
 
 First real train on the fixed pipeline (--model gbr, CPU, 23 min):
   GBR RMSE=0.2311 m R2=0.5491 (persistence 0.2951 / 0.2697) on 10,899 test rows
+
+AFTER the v2.2 medium fixes (same file, same venv):
+  └─ load_and_impute           152,991 rows (2,739 duplicate TIME/mooring
+                               rows dropped keeping best QC; 2,244 short-gap
+                               imputed; 3,203 QC-bad dropped)
+  └─ engineer_features         109,426 samples, 34 features (3 new direction
+                               presence flags), 4 mooring blocks
+  └─ windows                   107,601 (98.3%), contiguity 0 of 4,051,212
+                               steps > 3 h (max 2.00 h)
 ```
 
 The 4-day-window assumption is now true by construction, the flagship mooring
@@ -343,16 +352,16 @@ nothing because they have zero WHTH records (documented in §1.3).
 
 ## 8. New Data-Driven Findings (added to the issue register)
 
-| # | Severity | Problem | Recommended fix | Effort |
-|---|---|---|---|---|
+| # | Severity | Problem | Recommended fix | Effort | Status |
+|---|---|---|---|---|---|
 | N1 | **Critical** | DEPTH-in-key fragments 31 moorings into 285 pseudo-stations; 123 keys <100 rows; per-station windows collapse. | Identity = mooring (rounded LAT/LON 2–3 dp or 200 m clustering); DEPTH stays a feature; log merged-key counts. | 1–2 days | ✅ FIXED v2.1 |
 | N2 | **Critical** | Windows built over post-dropna rows ignore time contiguity — 19.2% of within-window steps >3 h (max 58,564 h); "48-step = 4-day" is false for most windows. | Enforce ≤3-h spacing inside `valid_window_starts`; then decide data strategy for the ~3.4k true-run rows (gap-aware imputation / re-sequencing). | 1 week (incl. research decision) | ✅ FIXED v2.1 |
 | N3 | **High** | Imputation synthesizes 1.11 M rows (8.1×) that FE then deletes (missing WWPP/SWPP/WPMH/WPTE); absent years and scattered gaps never imputed; no opt-out. | Gap-aware, length-capped imputation of all contract columns; `--no-impute`; `n_imputed` in results.json. | 1 week | ✅ FIXED v2.1 |
 | N4 | **High** | QC flags ignored: 3,199 bad (QC=4) + 5 other bad WHTH rows in training. | Filter QC ∈ {0,1} on load (flag to disable); reconcile QC=0-but-NaN rows. | Quick | ✅ FIXED v2.1 |
-| N5 | **Medium** | Real (:59) and synthetic (:00) rows share 2-h bins → resample mean contaminates real values; 2,724 rounded-key duplicate collisions also averaged. | Drop duplicates within key before resample; timestamp-align synthetic rows to the source cadence (:59). | Quick |
-| N6 | **Medium** | Missing direction encoded as north (sin0/cos1); 29.3% of direction rows. | Add presence flags or station-median fill for directions. | Quick |
-| N7 | **Medium** | This dataset cannot reproduce the README single-station benchmark (flagship longest run 44 < 48). | Relabel the benchmark table with its source dataset; regenerate on the current data once N1/N2 land. | Quick |
-| N8 | **Medium** | Anomaly columns cover only 138,864/156,679 rows and are unused. | Decide: run step1 on the merged data (expensive) or drop the columns from the HPC contract. | 1–2 days |
+| N5 | **Medium** | Real (:59) and synthetic (:00) rows share 2-h bins → resample mean contaminates real values; 2,724 rounded-key duplicate collisions also averaged. | Drop duplicates within key before resample; timestamp-align synthetic rows to the source cadence (:59). | Quick | ✅ FIXED v2.2 (see §9b) |
+| N6 | **Medium** | Missing direction encoded as north (sin0/cos1); 29.3% of direction rows. | Add presence flags or station-median fill for directions. | Quick | ✅ FIXED v2.2 (see §9b) |
+| N7 | **Medium** | This dataset cannot reproduce the README single-station benchmark (flagship longest run 44 < 48). | Relabel the benchmark table with its source dataset; regenerate on the current data once N1/N2 land. | Quick | ✅ FIXED v2.2 (see §9b) |
+| N8 | **Medium** | Anomaly columns cover only 138,864/156,679 rows and are unused. | Decide: run step1 on the merged data (expensive) or drop the columns from the HPC contract. | 1–2 days | ✅ FIXED v2.2 (dropped from the HPC contract in the adapter; kept in merged_wave_data.csv) |
 | N9 | **Low** | Mixed cadences (91 s bursts to 2 h) averaged without regime flags; WPPE r=0.03 with WHTH (fine), DEPTH r=0.38 acts as station proxy. | Add per-row `n_samples_in_bin` feature during resample (cheap, informative). | 1–2 days | open |
 
 ## 8b. High-Severity Fixes Applied (v2.1) — what changed and where
@@ -438,6 +447,128 @@ All line numbers refer to the current files (2026-09-01).
   `hpc/scripts/run_job.slurm:89-102`
 - Regression test: `extended_test.py:194` asserts `"--hf_token" not in slurm`.
 
+## 9b. Medium-Severity Fixes Applied (v2.2) — what changed and where
+
+All line numbers refer to the current files (2026-09-01).
+
+### ✅ N5 — Duplicate (TIME, mooring) collisions no longer averaged
+Coordinate rounding can collapse distinct deployments into one bin — those
+2,739 duplicate rows were silently averaged by `resample().mean()`.
+`load_and_impute` now drops duplicates within (TIME, mooring) before
+resampling, keeping the best-QC row (stable argsort puts QC=0 first, NaN
+last) — `hpc/src/run_pipeline.py:218-229`. (The bin-contamination half was
+already resolved in v2.1: gap imputation only fills empty bins.)
+
+### ✅ N6 — Missing direction no longer encoded as north
+`_engineer_station_block` adds `WPDI_present` / `WWPD_present` /
+`SWPD_present` binary features alongside sin/cos, so the model can
+distinguish "missing direction" from "north" —
+`hpc/src/run_pipeline.py:342-348`. Feature count is now 34.
+
+### ✅ N7 — README benchmark table relabeled as legacy
+The results table is explicitly labeled "legacy benchmark (kept for
+reference only)" with a per-model regime column and the reason it is not
+reproducible, plus the first v2.1 pooled reference run —
+`README.md:171-191`.
+
+### ✅ N8 — Partial anomaly columns dropped from the HPC contract
+`anomaly_score/anomaly_flag/anomaly_score_z` (step1 ran on one source file
+only — 17,815 NaN) are dropped by the export adapter with a NOTE; they
+remain in `merged_wave_data.csv` for future use —
+`scripts/export_for_hpc.py:135-142`.
+
+### ✅ R4 — SLURM hardening
+`set -euo pipefail` (`run_job.slurm:25`); the in-job `pip install` is
+removed (the env comes from `environment.yml`) and replaced with an
+import-assert that fails fast on a wrong Python —
+`hpc/scripts/run_job.slurm:70-75`.
+
+### ✅ R5 — Seeded, fully-recorded runs
+`--seed` flag (default 42) + `torch.manual_seed`/`np.random.seed` in main —
+`hpc/src/run_pipeline.py:997,1035-1036`. `results.json["config"]` now
+records seed, epochs, batch sizes, split fractions, buffer, train/val date
+boundaries and per-mooring split membership —
+`hpc/src/run_pipeline.py:1170-1181`.
+
+### ✅ R6 — TimeSeriesSplit for GBR hyperparameter search
+`RandomizedSearchCV(cv=TimeSeriesSplit(n_splits=3))` — no more future→past
+validation leakage — `hpc/src/run_pipeline.py:105,624-628`.
+
+### ✅ P1 — Pre-tensored sequence datasets
+`SeqDataset` converts X/y to tensors once in `__init__` (was a numpy→torch
+copy per sample); local test runtime dropped 55 s → 28 s —
+`hpc/src/run_pipeline.py:460-470`.
+
+### ✅ P2 — GPU request standardized on single GPU
+The pipeline is single-GPU by design (`device_map={"":0}`); docs now agree:
+slurm header notes (`run_job.slurm:17-22`), HPC_GUIDE example
+(`hpc/HPC_GUIDE.md:110-126`), DEPLOYMENT_CHECKLIST Step 8.
+
+### ✅ P4 — Row-level Python loops removed
+Mooring assignment is vectorized (rounded columns + zip + dict lookup, no
+`itertuples`) in the shared module — `hpc/src/moorings.py:37-65`. The
+remaining per-mooring `groupby` loop in `engineer_features` is inherent to
+the design.
+
+### ✅ P5 — env_check reads a sample, not the full CSV
+Integrity check reads `nrows=5000` with a comment explaining the login-node
+policy; full-data checks live in smoke_test (salloc) —
+`hpc/scripts/env_check.py:99-105`.
+
+### ✅ M2 — Shared moorings module (adapter duplication removed)
+New `hpc/src/moorings.py` is the single source of truth for
+`assign_moorings`/constants; `run_pipeline.py` imports it
+(`hpc/src/run_pipeline.py:154-156`) and the adapter's ~30-line copy is
+deleted (`scripts/export_for_hpc.py:30-33`). One change now updates both
+callers.
+
+### ✅ M3 — Config-file hyperparameters with CLI precedence
+`--config file.json` overlays epochs, batch_size, llama_batch_size,
+impute_max_gap, seed, split [tr,val,test], buffer; a key applies only if
+its CLI value still equals the parser default, unknown keys warn —
+`hpc/src/run_pipeline.py:998-1000,1020-1032`. Effective split/buffer logged
+(`:1055-1060`) and recorded in results.json (`:1170-1181`).
+
+### ✅ M4 — Portable scratch root in the HPC tests
+`SCRATCH` honors `IMOS_SCRATCH` env var with the Bunya default —
+`hpc/scripts/smoke_test.py:21`, `hpc/scripts/extended_test.py:18` — the
+tests can now run off-cluster/CI.
+
+### ✅ M6 — environment.yml version-pinned
+Scientific + HF stack pinned to compatible ranges (transformers >=4.36,<6
+matching the v4/v5 loader support; sklearn/pandas/numpy ranges) with a note
+to tighten to exact pins after a verified Bunya build —
+`hpc/environment.yml:3,10-31`.
+
+### ✅ D1 — Split membership recorded per mooring
+`results.json["config"]["split_by_mooring"]` records each mooring block's
+train/val/test row counts, making the global-split caveat auditable —
+`hpc/src/run_pipeline.py:1106-1113,1180`.
+
+### ✅ D2 — `--predict-from` for rolling forecasts
+Predict mode keeps only windows whose forecast time ≥ the given ISO
+timestamp, logging kept/total — `hpc/src/run_pipeline.py:1001,908-918`.
+
+### ✅ D4 — GBR evaluated on the same window set as FPT/Llama
+`train_gbr(..., te_starts=...)` reports its headline RMSE/R2 on window
+target rows (`te_starts + SEQ_LEN`), with the row-wise metrics logged as
+secondary — `hpc/src/run_pipeline.py:658-676`. results.json model metrics
+are now comparable across models.
+
+### ✅ O1 — CI pipeline
+`.github/workflows/ci.yml`: syntax-checks all pipeline code, runs the local
+pipeline test (real trainers on synthetic data), and smoke-tests the
+merge → export chain. (Runs on push/PR; verify the first GitHub run.)
+
+### ✅ O2 — Apptainer definition
+`hpc/apptainer.def` builds the environment from `environment.yml` into a
+container with the pipeline as runscript; conda remains the fallback.
+Marked "untested on Bunya" until the first build is validated.
+
+### ✅ O3 — Requeue + failure notifications
+`#SBATCH --requeue` (safe with atomic checkpoints + resume) and commented
+`--mail-type=END,FAIL`/`--mail-user` lines — `hpc/scripts/run_job.slurm:40-44`.
+
 ---
 
 ## 9. Code & Delivery Audit (v1 findings, retained)
@@ -451,9 +582,9 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | R1 | High | smoke/extended tests inline stale single-station FE logic; never call the real functions — false confidence. | ✅ FIXED v2.1 — both rewritten around `load_and_impute`/`engineer_features`/`valid_window_starts` (§8b). | 1 week |
 | R2 | High | Non-atomic checkpoint writes; unguarded `torch.load` can kill the job. | ✅ FIXED v2.1 — `_atomic_save` (tmp+`os.replace()`); guarded loads with from-scratch fallback (§8b). | 1–2 d |
 | R3 | High | FPT has no resume; 4-day walltime, no `--requeue`. | ✅ FIXED v2.1 — resume from `fpt_epoch.pt` like Llama (§8b). | 1–2 d |
-| R4 | Med | slurm lacks `set -euo pipefail`; in-job `pip install` drifts versions; failures masked by `tail -1`. | `set -euo pipefail`; delete pip step; assert torch import. | Quick |
-| R5 | Med | Torch not seeded; results.json lacks seeds/epochs/batch/date-ranges. | Seed; extend `config`. | Quick |
-| R6 | Med | GBR CV uses default KFold on time-ordered data (future→past leakage). | `TimeSeriesSplit`. | Quick |
+| R4 | Med | slurm lacks `set -euo pipefail`; in-job `pip install` drifts versions; failures masked by `tail -1`. | `set -euo pipefail`; delete pip step; assert torch import. | ✅ FIXED v2.2 — `set -euo pipefail`, pip step removed, import-assert (§9b). | Quick |
+| R5 | Med | Torch not seeded; results.json lacks seeds/epochs/batch/date-ranges. | Seed; extend `config`. | ✅ FIXED v2.2 — seeds + full config capture incl. dates (§9b). | Quick |
+| R6 | Med | GBR CV uses default KFold on time-ordered data (future→past leakage). | `TimeSeriesSplit`. | ✅ FIXED v2.2 — `TimeSeriesSplit` (§9b). | Quick |
 
 ### Security
 | # | Sev | Problem | Fix | Effort |
@@ -464,80 +595,76 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 ### Performance & resource waste
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
-| P1 | Med | Per-sample numpy→torch copy, `num_workers=0`. | Pre-tensor datasets or `num_workers=2–4`. | Quick |
-| P2 | Med | `--gres=gpu:h100:1` vs docs' `h100:3` — pipeline is single-GPU. | Standardize on 1 GPU (or implement DDP). | Quick |
+| P1 | Med | Per-sample numpy→torch copy, `num_workers=0`. | Pre-tensor datasets or `num_workers=2–4`. | ✅ FIXED v2.2 — pre-tensored `SeqDataset` (§9b). | Quick |
+| P2 | Med | `--gres=gpu:h100:1` vs docs' `h100:3` — pipeline is single-GPU. | Standardize on 1 GPU (or implement DDP). | ✅ FIXED v2.2 — standardized on 1 GPU across slurm/docs (§9b). | Quick |
 | P3 | Low | Python-loop physics correction over ~150k rows. | Vectorize. | Quick |
-| P4 | Low | `itertuples` row loops for station keys; per-block groupby overhead. | Vectorize with `np.round` + zip. | 1–2 d |
-| P5 | Low | env_check reads 65 MB CSV twice; tests run on login node. | `nrows=5` check; salloc for tests. | Quick |
+| P4 | Low | `itertuples` row loops for station keys; per-block groupby overhead. | Vectorize with `np.round` + zip. | ✅ FIXED v2.2 — vectorized mooring assignment (no row loops) (§9b). | 1–2 d |
+| P5 | Low | env_check reads 65 MB CSV twice; tests run on login node. | `nrows=5` check; salloc for tests. | ✅ FIXED v2.2 — env_check samples nrows=5000 (§9b). | Quick |
 
 ### Maintainability
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
 | M1 | High | FE math duplicated in 4 places (pipeline + 3 test scripts), already drifted. | ✅ FIXED v2.1 — all three test scripts now call the real functions (with R1). | 1 week |
-| M2 | Med | `export_for_hpc.py` copy-pastes station-key logic. | Shared `station_keys.py` module. | 1–2 d |
-| M3 | Med | All hyperparameters are code constants; results can't be traced to config. | Config file + dump into results.json. | 1 week |
-| M4 | Med | Tests hardcode `/scratch/user/$USER` — can't run in CI. | Env-var scratch root. | 1–2 d |
+| M2 | Med | `export_for_hpc.py` copy-pastes station-key logic. | Shared `station_keys.py` module. | ✅ FIXED v2.2 — shared `hpc/src/moorings.py` (§9b). | 1–2 d |
+| M3 | Med | All hyperparameters are code constants; results can't be traced to config. | Config file + dump into results.json. | ✅ FIXED v2.2 — `--config` overlay + effective config in results.json (§9b). | 1 week |
+| M4 | Med | Tests hardcode `/scratch/user/$USER` — can't run in CI. | Env-var scratch root. | ✅ FIXED v2.2 — `IMOS_SCRATCH` env override (§9b). | 1–2 d |
 | M5 | Low | Unused imports (`sns`, `plt`, `Path`, `mean_absolute_error`); orphaned `hist`. | Remove / use. | Quick |
-| M6 | Low | environment.yml unpinned (floats per build). | Pin after a verified build. | Quick |
+| M6 | Low | environment.yml unpinned (floats per build). | Pin after a verified build. | ✅ FIXED v2.2 — version ranges pinned (§9b). | Quick |
 
 ### Design & scalability
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
-| D1 | Med | 80/10/10 applies to station-rows, not the time axis; split membership not recorded. | Record per-station split counts; consider time-axis split once N1/N2 land. | Quick |
-| D2 | Med | Predict recomputes features for the whole CSV each run; no incremental mode. | `--predict_from` or feature cache. | 1 week |
+| D1 | Med | 80/10/10 applies to station-rows, not the time axis; split membership not recorded. | Record per-station split counts; consider time-axis split once N1/N2 land. | ✅ FIXED v2.2 — `split_by_mooring` recorded in config (§9b). | Quick |
+| D2 | Med | Predict recomputes features for the whole CSV each run; no incremental mode. | `--predict_from` or feature cache. | ✅ FIXED v2.2 — `--predict-from` window slicing (§9b). | 1 week |
 | D3 | Med | Imputation has no opt-out or reporting (now superseded by N3). | See N3. | — |
-| D4 | Med | GBR (rows) vs FPT/Llama (windows) metric bases incomparable in results.json. | Evaluate GBR on the same window set. | 1–2 d |
+| D4 | Med | GBR (rows) vs FPT/Llama (windows) metric bases incomparable in results.json. | Evaluate GBR on the same window set. | ✅ FIXED v2.2 — GBR evaluated on window set, row-wise secondary (§9b). | 1–2 d |
 | D5 | Low | Mixed-version checkpoint dirs fail with confusing shape errors. | Store n_feat + feature_cols hash in checkpoints. | Quick |
 | D6 | Low | No dtype coercion for wave columns (object dtypes crash resample). | `pd.to_numeric` coercion on load. | Quick |
 
 ### DevOps
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
-| O1 | Med | No CI; nothing runs the pipeline automatically. | GitHub Actions: synthetic 3-station GBR train+predict + assertions. | 1–2 d |
-| O2 | Med | No containerization (Bunya supports Apptainer). | Apptainer definition file; conda fallback. | 1 week |
-| O3 | Med | Silent job failures; no requeue. | `--mail-type=END,FAIL` + `--requeue` (after R2/R3). | Quick |
+| O1 | Med | No CI; nothing runs the pipeline automatically. | GitHub Actions: synthetic 3-station GBR train+predict + assertions. | ✅ FIXED v2.2 — `.github/workflows/ci.yml` (§9b). | 1–2 d |
+| O2 | Med | No containerization (Bunya supports Apptainer). | Apptainer definition file; conda fallback. | ✅ FIXED v2.2 — `hpc/apptainer.def` (§9b). | 1 week |
+| O3 | Med | Silent job failures; no requeue. | `--mail-type=END,FAIL` + `--requeue` (after R2/R3). | ✅ FIXED v2.2 — `--requeue` + mail directives (§9b). | Quick |
 | O4 | Low | rsync without `--delete` leaves stale remote files. | Add `--delete`. | Quick |
 | O5 | Low | Logger opens file per line; no levels. | Single handle; levels. | Quick |
 
 ---
 
-## 10. Prioritized Roadmap (v2.1)
+## 10. Prioritized Roadmap (v2.2)
 
-**Phase 0 — Data reality: DONE ✅ (v2.1)**
-- ~~N1~~ mooring-level station identity — fixed
-- ~~N2~~ time contiguity in `valid_window_starts` — fixed
-- ~~N3~~ gap-aware, length-capped imputation — fixed
-- ~~N4~~ QC filtering — fixed
+**Phase 0 — Data reality: DONE ✅ (v2.1)** — N1, N2, N3, N4 fixed.
 
-**Phase 1 — Safety & correctness: PARTLY DONE ✅ (v2.1)**
-- ~~S1~~ token off the command line — fixed
-- ~~R2/R3~~ atomic checkpoints + FPT resume — fixed
-- ~~R1/M1~~ tests exercise the real pipeline — fixed
-- Remaining: R4 (slurm `set -euo pipefail`), R5/R6 (seeds, TimeSeriesSplit),
-  P2 (GPU gres consistency) *(Quick — next batch)*
+**Phase 1 — Safety & correctness: DONE ✅ (v2.1/v2.2)** — S1, R2/R3, R1/M1
+fixed; R4, R5, R6, P2 fixed in v2.2.
 
-**Phase 2 — Data sufficiency follow-ups:**
-6. **N7** relabel the README benchmark table + regenerate benchmarks now that
-   N1/N2 hold *(Quick)*
-7. **N8** decide anomaly-column fate *(1–2 d)*
-8. **N5 (partial)** dup-collision dedup within mooring before resample *(Quick)*
+**Phase 2 — Data follow-ups: DONE ✅ (v2.2)** — N5 (dup dedup), N6 (direction
+presence flags), N7 (benchmark relabel), N8 (anomaly columns dropped from
+contract) fixed.
 
-**Phase 3 — Tests & CI:**
-9. O1 CI (GitHub Actions running `Pipeline_libraries_test.py`); M4 portable
-   scratch paths
+**Phase 3 — Tests, CI & tooling: DONE ✅ (v2.2)** — O1 CI workflow, M4 portable
+scratch, M6 pinned environment.yml, P5 lightweight env_check, O3 requeue/mail,
+O2 Apptainer definition (untested on Bunya — validate first build).
 
-**Phase 4 — Design hardening:** M2 shared station module (adapter duplication),
-M3 config file, D4 unified metric bases, D5/D6 checkpoint metadata + dtype guards
+**Phase 4 — Design hardening: MOSTLY DONE ✅ (v2.2)** — M2 shared moorings
+module, M3 config overlay, D1 split membership, D2 `--predict-from`, D4
+comparable GBR metrics, P1 pre-tensored datasets, P4 vectorized mooring
+assignment. Remaining: D5 (checkpoint metadata), D6 (dtype coercion guards).
 
-**Phase 5 — Scale & operations:** D2 incremental predict, O2 Apptainer,
-P1/P3/P4 perf, O3/O4/O5 ops polish
+**Phase 5 — Remaining open items (Low / polish):**
+- D5 checkpoint metadata (n_feat + feature_cols hash in checkpoints)
+- D6 wave-column dtype coercion guard on load
+- N9 per-bin sample-count feature; P3 vectorized physics loop
+- M5 dead imports; O4 rsync `--delete`; O5 logger polish
+- Validate the first Bunya Apptainer build (O2) and the first GitHub CI run (O1)
 
-**Top risks after v2.1:** (1) the data-strategy decision that N2's fix forced —
-gaps longer than 24 h are simply not trained on, so the models see 4-day
-windows of dense deployments only; whether that regime generalizes to
-operational forecasting is a research question, not a code one. (2) The old
-checkpoints/`feature_cols.json` are incompatible with the new mooring/feature
-semantics — retrain required (documented).
+**Top risks after v2.2:** (1) unchanged from v2.1 — gaps longer than 24 h are
+not trained on; whether the 4-day dense-deployment windows generalize to
+operational forecasting is a research question. (2) Old checkpoints and
+`feature_cols.json` are incompatible with v2.2 (34 features now) — retrain.
+(3) The GBR headline metric basis changed in v2.2 (window-based) — compare
+against the v2.1 row-wise number only via the secondary log line.
 
 ---
 

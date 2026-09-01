@@ -95,6 +95,12 @@ python hpc/src/run_pipeline.py --mode predict --input your_data.csv \
     --output outputs --checkpoint_dir outputs/checkpoints --model gbr
 ```
 
+Handy extras (all documented in `hpc/PIPELINE_STEPS.md`): `--config file.json`
+(hyperparameter overlay, e.g. `{"epochs": 20, "split": [0.7, 0.15, 0.15]}`),
+`--predict-from "2025-06-01"` (rolling forecasts), `--no-impute`,
+`--no-qc-filter`, `--seed N`. CI runs the local pipeline test on every
+push/PR (`.github/workflows/ci.yml`).
+
 ## Data Flow (End to End)
 
 ```bash
@@ -168,16 +174,25 @@ export HF_TOKEN=hf_xxxx
 Raw and cleaned IMOS data files (up to 65 MB) are **not** stored in this repository
 (git-ignored). They are available on request from the repository owner.
 
-## Results (H100 PCIe MIG 4g.40gb, QLoRA — single-station regime)
+## Results
 
-| Model | RMSE (m) | R2 |
-|---|---|---|
-| Persistence | 0.2413 | 0.2874 |
-| FastPatchTransformer | 0.2055 | 0.4830 |
-| GradientBoosting | 0.1985 | 0.5155 |
-| Patch-Llama-3.1-8B + LoRA | (in training) | — |
+> **N7 — legacy benchmark (kept for reference only).** The table below was
+> produced by the pre-migration single-station pipeline (H100 PCIe MIG
+> 4g.40gb, QLoRA) on a curated continuous single-station series. It is NOT
+> reproducible from the current merged dataset and predates the mooring
+> clustering and time-contiguous windowing (v2.1) — retrain to get
+> comparable numbers.
 
-Reproduce with: `--station "-19.3 147.62 28"` (see Multi-Station Support above).
+| Model | RMSE (m) | R2 | Regime |
+|---|---|---|---|
+| Persistence | 0.2413 | 0.2874 | legacy single-station |
+| FastPatchTransformer | 0.2055 | 0.4830 | legacy single-station |
+| GradientBoosting | 0.1985 | 0.5155 | legacy single-station |
+| Patch-Llama-3.1-8B + LoRA | (in training) | — | — |
+
+First v2.1 run (pooled multi-mooring, GBR, CPU dry-run on the merged dataset):
+**RMSE 0.2311 m / R2 0.5491** on 10,899 test rows (persistence 0.2951 / 0.2697) —
+for reference only; the proper benchmark run belongs on the HPC GPU.
 
 ## License
 

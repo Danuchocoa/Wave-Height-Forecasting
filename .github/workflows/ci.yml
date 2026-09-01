@@ -1,0 +1,61 @@
+# CI gate for the HPC pipeline (O1): runs the local pipeline test
+# (hpc/scripts/Pipeline_libraries_test.py) on synthetic 3-mooring data —
+# real load_and_impute / engineer_features / train_fpt / train_gbr /
+# predict-flow, CPU only, no HF packages.
+name: pipeline-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pipeline-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all pipeline code
+        run: |
+          python -m py_compile hpc/src/run_pipeline.py hpc/src/moorings.py \
+            hpc/scripts/env_check.py hpc/scripts/smoke_test.py \
+            hpc/scripts/extended_test.py hpc/scripts/Pipeline_libraries_test.py \
+            scripts/export_for_hpc.py scripts/merge_and_report.py \
+            scripts/generate_merged_eda.py scripts/eda_report.py \
+            scripts/generate_report.py scripts/step1_llm_cleaning.py
+
+      - name: Run local pipeline test (synthetic data, real trainers)
+        run: python hpc/scripts/Pipeline_libraries_test.py
+
+      - name: Export adapter smoke (synthetic merged CSV)
+        run: |
+          python - <<'EOF'
+          import numpy as np, pandas as pd, subprocess, sys
+          np.random.seed(42)
+          rows = []
+          for lat, lon, depth, base in [(-19.30,147.62,28.0,2.5),(-20.50,148.10,40.0,3.2),(-18.10,146.70,60.0,1.8)]:
+              t = pd.date_range("2025-01-01", periods=730, freq="2h")
+              whth = np.maximum(0.05, base*(1+0.8*np.sin(np.arange(730)/3)) + np.random.exponential(0.5,730))
+              for i, ts in enumerate(t):
+                  rows.append({"TIME": ts, "WHTH": whth[i], "WHTE": whth[i]*1.02, "WMSH": whth[i]*0.31,
+                               "WWSH": whth[i]*0.75, "SWSH": whth[i]*0.12, "WPPE": 4.5+whth[i]*0.4,
+                               "WWPP": 4.5+whth[i]*0.38, "SWPP": 4.5+whth[i]*0.34, "WPTH": 4.0+whth[i]*0.3,
+                               "WPMH": 5.0+whth[i]*0.5, "WPTE": 4.0+whth[i]*0.3, "WPDI": 135.0,
+                               "WWPD": 135.0, "SWPD": 135.0, "DEPTH": depth,
+                               "LATITUDE": lat, "LONGITUDE": lon})
+          pd.DataFrame(rows).to_csv("scripts/IMOS_ci_Wave_time-series_syn.csv", index=False)
+          sys.exit(subprocess.run([sys.executable, "scripts/merge_and_report.py"]).returncode)
+          EOF
+          python scripts/export_for_hpc.py --skip-merge
+          test -f cleaned_data_merged.csv

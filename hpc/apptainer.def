@@ -1,0 +1,28 @@
+# O2 — Apptainer definition for the IMOS wave pipeline environment.
+# Build on a compute node:  apptainer build imos_wave.sif apptainer.def
+# (Bunya supports Apptainer; conda setup_conda.sh remains the fallback path.)
+# NOTE: untested on Bunya — validate the first build before relying on it.
+
+Bootstrap: docker
+From: continuumio/miniconda3:latest
+
+%files
+    environment.yml /opt/environment.yml
+    src/run_pipeline.py /opt/imos/src/run_pipeline.py
+    src/moorings.py /opt/imos/src/moorings.py
+
+%post
+    conda env create -f /opt/environment.yml -p /opt/conda/envs/deepseek_env \
+        || conda env update -f /opt/environment.yml -p /opt/conda/envs/deepseek_env
+    conda clean -afy
+
+%environment
+    export PATH=/opt/conda/envs/deepseek_env/bin:$PATH
+
+%runscript
+    exec python /opt/imos/src/run_pipeline.py "$@"
+
+%help
+    IMOS wave forecasting pipeline container.
+    Run:  apptainer run --nv imos_wave.sif --input /scratch/.../cleaned_data_merged.csv \
+              --output /scratch/.../outputs --model gbr
