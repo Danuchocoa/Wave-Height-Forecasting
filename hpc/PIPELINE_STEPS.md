@@ -37,11 +37,11 @@ impute_max_gap=12, no_qc_filter=False)`
 4. **Duplicate removal** (v2.2): duplicate (TIME, mooring) rows — caused by
    coordinate rounding collapsing distinct deployments — are dropped before
    resampling, keeping the best-QC row.
-4. **Optional `--station "LAT LON [DEPTH]"` filter**: maps the given point
+5. **Optional `--station "LAT LON [DEPTH]"` filter**: maps the given point
    through the same clustering (DEPTH argument accepted but ignored, with a
    NOTE); exits with the available mooring list if nothing matches.
    Reproduces the original single-station regime.
-5. **Gap-aware imputation** (v2.1, replaces the whole-year synthesis):
+6. **Gap-aware imputation** (v2.1, replaces the whole-year synthesis):
    - Per mooring, resample WHTH to 2h and find NaN stretches (empty bins)
      that are **interior** (data on both sides) and ≤ `--impute-max-gap`
      bins (default 12 = 24 h). Long gaps (deployments) are left alone;
@@ -82,7 +82,7 @@ boundaries, then concatenates blocks in station-major order. Per block:
 
 Returns `(feats_df, feat_cols, whth_ref, blocks)`:
 - `feats_df` — NaN-dropped feature rows (+`station_key`/`station_label`);
-- `feat_cols` — the 31-column feature list (persisted for predict mode);
+- `feat_cols` — the 35-column feature list (persisted for predict mode);
 - `whth_ref` — 2h-resampled WHTH aligned to `feats_df` rows (used as the
   physics "current" value);
 - `blocks` — `(start_row, end_row_excl, station_label)` per station.
@@ -105,6 +105,7 @@ Returns `(feats_df, feat_cols, whth_ref, blocks)`:
 ## PHYSICS CORRECTION
 
 **Function:** `physics_correct(whth_pred, peak_period, depth, whth_current)`
+(vectorized over arrays since v2.3; scalar API preserved)
 
 Applied to every prediction (training evaluation **and** predict mode).
 Returns `(corrected_value, n_violations)`. Four constraints, in order:

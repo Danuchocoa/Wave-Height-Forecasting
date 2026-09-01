@@ -1,5 +1,11 @@
 # Full Project Audit — Data, Cleaning, Imputation, Features, Models, Hyperparameters, Delivery
 
+> **Version 2.3** — all Low findings (N9, S2, P3, M5, D5, D6, O4, O5) are now
+> FIXED too; details in **§9c**. Feature count is 35 (added
+> `n_samples_in_bin`). Every finding in the issue register (§8/§9) is now
+> closed except the two operational validations (first Bunya Apptainer build,
+> first GitHub CI run).
+
 > **Version 2.1** — the 8 Critical/High findings (N1–N4, R1–R3, S1) are FIXED.
 > Details of every fix with exact line numbers are in **§8b**, and the post-fix
 > measured behavior is in **§7b**. Post-fix numbers on the real dataset:
@@ -341,6 +347,14 @@ AFTER the v2.2 medium fixes (same file, same venv):
                                presence flags), 4 mooring blocks
   └─ windows                   107,601 (98.3%), contiguity 0 of 4,051,212
                                steps > 3 h (max 2.00 h)
+  └─ v2.2 real train (TimeSeriesSplit, window-based GBR metrics):
+                               GBR RMSE=0.2309 m R2=0.5531
+                               (persistence 0.2949 / 0.2708)
+
+AFTER the v2.3 low fixes (same file, same venv):
+  └─ engineer_features         109,426 samples, 35 features (n_samples_in_bin
+                               added), 4 mooring blocks — windows and
+                               contiguity unchanged (107,601, 0 violations)
 ```
 
 The 4-day-window assumption is now true by construction, the flagship mooring
@@ -362,7 +376,7 @@ nothing because they have zero WHTH records (documented in §1.3).
 | N6 | **Medium** | Missing direction encoded as north (sin0/cos1); 29.3% of direction rows. | Add presence flags or station-median fill for directions. | Quick | ✅ FIXED v2.2 (see §9b) |
 | N7 | **Medium** | This dataset cannot reproduce the README single-station benchmark (flagship longest run 44 < 48). | Relabel the benchmark table with its source dataset; regenerate on the current data once N1/N2 land. | Quick | ✅ FIXED v2.2 (see §9b) |
 | N8 | **Medium** | Anomaly columns cover only 138,864/156,679 rows and are unused. | Decide: run step1 on the merged data (expensive) or drop the columns from the HPC contract. | 1–2 days | ✅ FIXED v2.2 (dropped from the HPC contract in the adapter; kept in merged_wave_data.csv) |
-| N9 | **Low** | Mixed cadences (91 s bursts to 2 h) averaged without regime flags; WPPE r=0.03 with WHTH (fine), DEPTH r=0.38 acts as station proxy. | Add per-row `n_samples_in_bin` feature during resample (cheap, informative). | 1–2 days | open |
+| N9 | **Low** | Mixed cadences (91 s bursts to 2 h) averaged without regime flags; WPPE r=0.03 with WHTH (fine), DEPTH r=0.38 acts as station proxy. | Add per-row `n_samples_in_bin` feature during resample (cheap, informative). | 1–2 days | ✅ FIXED v2.3 (see §9c) |
 
 ## 8b. High-Severity Fixes Applied (v2.1) — what changed and where
 
@@ -569,6 +583,63 @@ Marked "untested on Bunya" until the first build is validated.
 `#SBATCH --requeue` (safe with atomic checkpoints + resume) and commented
 `--mail-type=END,FAIL`/`--mail-user` lines — `hpc/scripts/run_job.slurm:40-44`.
 
+## 9c. Low-Severity Fixes Applied (v2.3) — what changed and where
+
+All line numbers refer to the current files (2026-09-01).
+
+### ✅ N9 — Per-bin sample count exposes the sampling regime
+`_engineer_station_block` adds `n_samples_in_bin` (count of WHTH samples in
+each 2-h bin) so the model can distinguish 10-min bursts from 1-h/2-h
+cadences averaged into the same bin — `hpc/src/run_pipeline.py:352-354`.
+Feature count is now **35**.
+
+### ✅ S2 — Account placeholder instead of a committed account
+`#SBATCH --account=CHANGE_ME` with a "find yours with groups" comment —
+`hpc/scripts/run_job.slurm:39-40`; checklist Step 8 wording updated
+(`hpc/DEPLOYMENT_CHECKLIST.md`). (The `YOUR_HF_TOKEN` half was already
+removed in S1.)
+
+### ✅ P3 — Vectorized physics correction
+`physics_correct` now operates on numpy arrays (mask + `np.where`/`np.minimum`
+per constraint, per-element violation counts) while keeping the scalar API
+the tests use — `hpc/src/run_pipeline.py:441-469`. All four call sites
+(train_fpt, train_gbr, train_llama, run_predict) now call it vectorized —
+e.g. `hpc/src/run_pipeline.py:639-645` — removing four ~150k-iteration
+Python loops.
+
+### ✅ M5 — Dead imports removed; training history recorded
+Removed unused `matplotlib`/`plt`/`sns`/`Path`/`mean_absolute_error` imports
+(`hpc/src/run_pipeline.py:28-30,89-97`) and the orphaned FPT `hist` is now
+recorded in `results.json["config"]["fpt_history"]` —
+`hpc/src/run_pipeline.py:1109-1114,1204`.
+
+### ✅ D5 — Checkpoint metadata prevents confusing shape errors
+All checkpoints embed `n_feat` + a 12-char `feature_cols_sha` fingerprint:
+`fpt_best.pt` (`:626`), `pllama_best.pt` (`:861-862`), `gbr_model.pkl`
+(`:679-682`); `_feature_cols_sha` helper at `:174-175`. `run_predict`
+validates metadata on load and exits with a clear "trained on a different
+feature set" message before any shape error — `hpc/src/run_pipeline.py:943-958`
+(applied to all three model loads at `:980-995`). Legacy-format checkpoints
+(no metadata) still load.
+
+### ✅ D6 — Wave-column dtype coercion on load
+`load_and_impute` coerces object-dtype `FEATURE_BASE`/`DIR_VARS`/WHTH-family
+columns with `pd.to_numeric` and logs the fixed columns — instead of
+crashing inside `resample()` with an opaque error —
+`hpc/src/run_pipeline.py:218-224`.
+
+### ✅ O4 — rsync deletes stale remote files
+`upload_data.sh` adds `--delete` to the `src/` and `scripts/` rsync steps
+(and explicitly ships `moorings.py`) — `hpc/scripts/upload_data.sh:56-58,67-69`.
+(The PowerShell uploader uses scp per file; a fresh-upload convention is
+documented in the checklist.)
+
+### ✅ O5 — Logger uses a single file handle
+`Logger` opens the log file once per session (was open/append/close per
+line) with per-line flush preserved for live `tail -f` —
+`hpc/src/run_pipeline.py:107-131`; added `warn()`/`error()` level helpers
+(`:122-125`) and `close()`.
+
 ---
 
 ## 9. Code & Delivery Audit (v1 findings, retained)
@@ -590,14 +661,14 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
 | S1 | High | HF token expanded on srun command line (visible via `ps`/`sacct`). | ✅ FIXED v2.1 — dropped from srun; env var only + slurm regression test (§8b). | Quick |
-| S2 | Low | Committed `a_rahimi` account + `YOUR_HF_TOKEN` placeholder. | Placeholder + explicit fail if token unset. | Quick |
+| S2 | Low | Committed `a_rahimi` account + `YOUR_HF_TOKEN` placeholder. | ✅ FIXED v2.3 — `--account=CHANGE_ME` (token half fixed in S1). | Quick |
 
 ### Performance & resource waste
 | # | Sev | Problem | Fix | Effort |
 |---|---|---|---|---|
 | P1 | Med | Per-sample numpy→torch copy, `num_workers=0`. | Pre-tensor datasets or `num_workers=2–4`. | ✅ FIXED v2.2 — pre-tensored `SeqDataset` (§9b). | Quick |
 | P2 | Med | `--gres=gpu:h100:1` vs docs' `h100:3` — pipeline is single-GPU. | Standardize on 1 GPU (or implement DDP). | ✅ FIXED v2.2 — standardized on 1 GPU across slurm/docs (§9b). | Quick |
-| P3 | Low | Python-loop physics correction over ~150k rows. | Vectorize. | Quick |
+| P3 | Low | Python-loop physics correction over ~150k rows. | ✅ FIXED v2.3 — vectorized `physics_correct` (§9c). | Quick |
 | P4 | Low | `itertuples` row loops for station keys; per-block groupby overhead. | Vectorize with `np.round` + zip. | ✅ FIXED v2.2 — vectorized mooring assignment (no row loops) (§9b). | 1–2 d |
 | P5 | Low | env_check reads 65 MB CSV twice; tests run on login node. | `nrows=5` check; salloc for tests. | ✅ FIXED v2.2 — env_check samples nrows=5000 (§9b). | Quick |
 
@@ -608,7 +679,7 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | M2 | Med | `export_for_hpc.py` copy-pastes station-key logic. | Shared `station_keys.py` module. | ✅ FIXED v2.2 — shared `hpc/src/moorings.py` (§9b). | 1–2 d |
 | M3 | Med | All hyperparameters are code constants; results can't be traced to config. | Config file + dump into results.json. | ✅ FIXED v2.2 — `--config` overlay + effective config in results.json (§9b). | 1 week |
 | M4 | Med | Tests hardcode `/scratch/user/$USER` — can't run in CI. | Env-var scratch root. | ✅ FIXED v2.2 — `IMOS_SCRATCH` env override (§9b). | 1–2 d |
-| M5 | Low | Unused imports (`sns`, `plt`, `Path`, `mean_absolute_error`); orphaned `hist`. | Remove / use. | Quick |
+| M5 | Low | Unused imports (`sns`, `plt`, `Path`, `mean_absolute_error`); orphaned `hist`. | ✅ FIXED v2.3 — imports removed; `hist` recorded in results.json (§9c). | Quick |
 | M6 | Low | environment.yml unpinned (floats per build). | Pin after a verified build. | ✅ FIXED v2.2 — version ranges pinned (§9b). | Quick |
 
 ### Design & scalability
@@ -618,8 +689,8 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | D2 | Med | Predict recomputes features for the whole CSV each run; no incremental mode. | `--predict_from` or feature cache. | ✅ FIXED v2.2 — `--predict-from` window slicing (§9b). | 1 week |
 | D3 | Med | Imputation has no opt-out or reporting (now superseded by N3). | See N3. | — |
 | D4 | Med | GBR (rows) vs FPT/Llama (windows) metric bases incomparable in results.json. | Evaluate GBR on the same window set. | ✅ FIXED v2.2 — GBR evaluated on window set, row-wise secondary (§9b). | 1–2 d |
-| D5 | Low | Mixed-version checkpoint dirs fail with confusing shape errors. | Store n_feat + feature_cols hash in checkpoints. | Quick |
-| D6 | Low | No dtype coercion for wave columns (object dtypes crash resample). | `pd.to_numeric` coercion on load. | Quick |
+| D5 | Low | Mixed-version checkpoint dirs fail with confusing shape errors. | ✅ FIXED v2.3 — n_feat + feature_cols sha embedded and validated on load (§9c). | Quick |
+| D6 | Low | No dtype coercion for wave columns (object dtypes crash resample). | ✅ FIXED v2.3 — coercion on load with log (§9c). | Quick |
 
 ### DevOps
 | # | Sev | Problem | Fix | Effort |
@@ -627,8 +698,8 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | O1 | Med | No CI; nothing runs the pipeline automatically. | GitHub Actions: synthetic 3-station GBR train+predict + assertions. | ✅ FIXED v2.2 — `.github/workflows/ci.yml` (§9b). | 1–2 d |
 | O2 | Med | No containerization (Bunya supports Apptainer). | Apptainer definition file; conda fallback. | ✅ FIXED v2.2 — `hpc/apptainer.def` (§9b). | 1 week |
 | O3 | Med | Silent job failures; no requeue. | `--mail-type=END,FAIL` + `--requeue` (after R2/R3). | ✅ FIXED v2.2 — `--requeue` + mail directives (§9b). | Quick |
-| O4 | Low | rsync without `--delete` leaves stale remote files. | Add `--delete`. | Quick |
-| O5 | Low | Logger opens file per line; no levels. | Single handle; levels. | Quick |
+| O4 | Low | rsync without `--delete` leaves stale remote files. | ✅ FIXED v2.3 — `--delete` on src/ + scripts/ rsyncs (§9c). | Quick |
+| O5 | Low | Logger opens file per line; no levels. | ✅ FIXED v2.3 — single file handle + warn/error helpers (§9c). | Quick |
 
 ---
 
@@ -652,12 +723,16 @@ module, M3 config overlay, D1 split membership, D2 `--predict-from`, D4
 comparable GBR metrics, P1 pre-tensored datasets, P4 vectorized mooring
 assignment. Remaining: D5 (checkpoint metadata), D6 (dtype coercion guards).
 
-**Phase 5 — Remaining open items (Low / polish):**
-- D5 checkpoint metadata (n_feat + feature_cols hash in checkpoints)
-- D6 wave-column dtype coercion guard on load
-- N9 per-bin sample-count feature; P3 vectorized physics loop
-- M5 dead imports; O4 rsync `--delete`; O5 logger polish
+**Phase 5 — Low fixes: DONE ✅ (v2.3)**
+- ~~D5~~ checkpoint metadata, ~~D6~~ dtype coercion, ~~N9~~ n_samples_in_bin,
+  ~~P3~~ vectorized physics, ~~M5~~ dead imports + hist capture,
+  ~~O4~~ rsync `--delete`, ~~O5~~ single-handle logger, ~~S2~~ account
+  placeholder — all fixed, details in §9c.
+
+**Remaining operational validations (not code issues):**
 - Validate the first Bunya Apptainer build (O2) and the first GitHub CI run (O1)
+- Re-run the HPC GPU benchmark suite (Llama included) on the v2.3 feature set
+- Consider a per-mooring split variant if the research questions demand it
 
 **Top risks after v2.2:** (1) unchanged from v2.1 — gaps longer than 24 h are
 not trained on; whether the 4-day dense-deployment windows generalize to
