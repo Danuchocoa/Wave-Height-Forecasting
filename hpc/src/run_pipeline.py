@@ -98,12 +98,11 @@ from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 
 from numpy.lib.stride_tricks import sliding_window_view
-from scipy.cluster.hierarchy import fclusterdata
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
-from sklearn.model_selection import RandomizedSearchCV
+from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
 
 warnings.filterwarnings("ignore")
 
@@ -151,79 +150,20 @@ FEATURE_BASE = ["WWSH","SWSH","WPPE","WWPP","SWPP","WPTH","WPMH","WPTE","DEPTH"]
 DIR_VARS     = ["WPDI", "WWPD", "SWPD"]
 LAGS         = [1, 2, 3, 6, 12, 24]
 
-# Mooring identity (multi-station support): coordinate micro-variants (GPS
-# drift between deployments, ~0.001-0.007 deg) are clustered into physical
-# moorings with complete linkage. DEPTH is NOT part of identity — it is a
-# time-varying measurement and stays a feature (FEATURE_BASE).
-# t=0.01 deg (~1 km) gives a stable 7-mooring solution on the merged dataset.
-MOORING_TOL_DEG = 0.01
-MOORING_PREC    = 3
-NO_COORD_STATION = "no_coords"
+# Mooring identity clustering is shared with the export adapter (M2):
+# hpc/src/moorings.py — assign_moorings, MOORING_TOL_DEG, MOORING_PREC,
+# NO_COORD_STATION.
+from moorings import MOORING_TOL_DEG, MOORING_PREC, NO_COORD_STATION, assign_moorings
 
 # Gap-aware imputation defaults (empty 2h bins between data, capped length)
 IMPUTE_MAX_GAP_BINS = 12   # 24 h
 WINDOW_MAX_STEP_H   = 3.0  # contiguity tolerance for 2h-cadence windows
+SEED                = 42
 
 # =============================================================================
 # DATA LOADING
 # =============================================================================
 
-def assign_moorings(df, log):
-    """Cluster rounded (LAT, LON) coordinate pairs into physical moorings.
-
-    Complete-linkage clustering at MOORING_TOL_DEG merges GPS micro-variants
-    (deployment drift) while keeping distinct moorings separate. DEPTH is NOT
-    part of identity — it is a time-varying measurement and stays a feature.
-    Adds df['station_key'] (int mooring id), df['station_label'] (str) and
-    logs the mooring table so the grouping is auditable.
-    Returns (df, mooring_map) where mooring_map maps rounded (lat, lon) to
-    (mooring_id, label) — used by the --station filter.
-    """
-    df = df.copy()
-    for c in ("LATITUDE", "LONGITUDE", "DEPTH"):
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    if "DEPTH" not in df.columns:
-        log._log("WARNING: 'DEPTH' column missing — using 0.0")
-        df["DEPTH"] = 0.0
-
-    lat = df["LATITUDE"].round(MOORING_PREC)
-    lon = df["LONGITUDE"].round(MOORING_PREC)
-    coord_ok = lat.notna() & lon.notna()
-    df["station_key"] = NO_COORD_STATION
-    df["station_label"] = NO_COORD_STATION
-    mooring_map = {}
-
-    if coord_ok.any():
-        pts = df.loc[coord_ok, ["LATITUDE", "LONGITUDE"]].round(MOORING_PREC).drop_duplicates()
-        pts_arr = pts.to_numpy()
-        ids = fclusterdata(pts_arr, t=MOORING_TOL_DEG, criterion="distance")
-        centroids = {}
-        point_to_id = {}
-        for p, i in zip(pts_arr, ids):
-            i = int(i)
-            point_to_id[tuple(p)] = i
-            centroids.setdefault(i, []).append(p)
-        centroids = {i: np.mean(v, axis=0) for i, v in centroids.items()}
-
-        keys = [point_to_id.get((a, b), NO_COORD_STATION) if ok else NO_COORD_STATION
-                for a, b, ok in zip(lat, lon, coord_ok)]
-        df["station_key"] = keys
-        labels = {}
-        for i, (clat, clon) in centroids.items():
-            labels[i] = f"m{i:02d}_{clat:.3f}_{clon:.3f}"
-        df["station_label"] = [labels.get(k, NO_COORD_STATION) for k in keys]
-        mooring_map = {p: (i, labels[i]) for p, i in point_to_id.items()}
-
-        log._log(f"Moorings clustered at {MOORING_TOL_DEG} deg: {len(centroids)}")
-        for i in sorted(centroids):
-            m = df["station_key"] == i
-            n_whth = int(df.loc[m, "WHTH"].notna().sum()) if "WHTH" in df.columns else 0
-            log._log(f"  {labels[i]:28s} {int(m.sum()):,} rows, {n_whth:,} WHTH-valid")
-    else:
-        log._log("WARNING: no valid coordinates — treating file as one station")
-
-    return df, mooring_map
 
 def _monthly_ref_stats(sub, g_mean, g_std):
     """Station's own 2011-2014 monthly WHTH stats; fall back to all-years,
@@ -270,6 +210,20 @@ def load_and_impute(data_path, log, station_filter=None, no_impute=False,
 
     # Mooring identity (clustered coordinates; DEPTH stays a feature)
     df, mooring_map = assign_moorings(df, log)
+
+    # N5: drop duplicate (TIME, mooring) rows — keep the best-QC row (coordinate
+    # rounding can collapse distinct deployments into one bin)
+    n_dup = int(df.reset_index().duplicated(subset=["TIME", "station_key"]).sum())
+    if n_dup:
+        df = df.reset_index()
+        if "WHTH_quality_control" in df.columns:
+            qc = pd.to_numeric(df["WHTH_quality_control"], errors="coerce")
+            # stable argsort puts good QC (0) first and NaNs last
+            df = df.iloc[qc.to_numpy().argsort(kind="stable")]
+        df = df.drop_duplicates(subset=["TIME", "station_key"], keep="first")
+        df = df.set_index("TIME").sort_index()
+        log._log(f"Dedup: dropped {n_dup:,} duplicate (TIME, mooring) rows (kept best QC)")
+
     stations = df.groupby("station_key", sort=False)
     log._log(f"Moorings detected: {stations.ngroups}")
 
@@ -383,12 +337,14 @@ def _engineer_station_block(sub, log):
     else:
         feats["delta_H"] = 0.3077
 
-    # Direction sin/cos
+    # Direction sin/cos + presence flag (N6: fillna(0) would encode missing
+    # directions as north — the presence flag lets the model distinguish)
     for dv in DIR_VARS:
         if dv in sub.columns:
             s = sub[dv].resample("2h").mean()
             feats[f"{dv}_sin"] = np.sin(np.deg2rad(s.fillna(0)))
             feats[f"{dv}_cos"] = np.cos(np.deg2rad(s.fillna(0)))
+            feats[f"{dv}_present"] = s.notna().astype(np.float32)
 
     # Temporal
     feats["hour_sin"] = np.sin(2 * np.pi * feats.index.hour / 24)
@@ -503,14 +459,16 @@ class FastPatchTransformer(nn.Module):
 class SeqDataset(Dataset):
     def __init__(self, X, y, L=48, H=1, valid=None):
         # valid: None (legacy contiguous — every start index) or a list/array of
-        # explicit window start positions (station-aware windows)
-        self.X=X; self.y=y; self.L=L; self.H=H; self.valid=valid
+        # explicit window start positions (station-aware windows).
+        # P1: X/y converted to tensors ONCE (was a numpy->torch copy per sample).
+        self.X = torch.as_tensor(np.asarray(X, dtype=np.float32))
+        self.y = torch.as_tensor(np.asarray(y, dtype=np.float32))
+        self.L=L; self.H=H; self.valid=valid
     def __len__(self):
         return len(self.valid) if self.valid is not None else max(0, len(self.X)-self.L-self.H+1)
     def __getitem__(self, i):
         s = self.valid[i] if self.valid is not None else i
-        return (torch.tensor(self.X[s:s+self.L], dtype=torch.float32),
-                torch.tensor(self.y[s+self.L+self.H-1], dtype=torch.float32))
+        return self.X[s:s+self.L], self.y[s+self.L+self.H-1]
 
 def valid_window_starts(blocks, a, b, index, max_step_h=WINDOW_MAX_STEP_H,
                         L=SEQ_LEN, H=STEPS_AHEAD):
@@ -658,11 +616,15 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
 # MODEL: Gradient Boosting
 # =============================================================================
 
-def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_meta=None):
+def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_meta=None,
+              te_starts=None):
     param_dist = {"n_estimators":[300,500,700],"max_depth":[4,5,7],
                   "learning_rate":[0.01,0.03,0.05],"subsample":[0.7,0.8,1.0],"min_samples_leaf":[5,10,20]}
     gbr_base = GradientBoostingRegressor(random_state=42)
-    search = RandomizedSearchCV(gbr_base, param_dist, n_iter=15, cv=3,
+    # R6: TimeSeriesSplit — default KFold on time-ordered data validates fold 1
+    # on EARLIER data than it trains on (mild temporal leakage)
+    search = RandomizedSearchCV(gbr_base, param_dist, n_iter=15,
+                                 cv=TimeSeriesSplit(n_splits=3),
                                  scoring="neg_root_mean_squared_error", n_jobs=-1, random_state=42)
     search.fit(X_train_s, y_train)
     log._log(f"GBR best: {search.best_params_}")
@@ -687,9 +649,26 @@ def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_
                                 whth_current=(te_meta["whth_current"][i] if te_meta is not None else y_test[max(0, i-1)]))
         preds_c.append(pc); n_viol += v
     preds_c = np.array(preds_c)
-    rmse = np.sqrt(mean_squared_error(y_test, preds_c)); r2 = r2_score(y_test, preds_c)
-    per_station = _per_station_metrics(te_meta["station"], y_test, preds_c) if te_meta is not None else {}
-    log._log(f"GBR: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds)} rows)")
+
+    # D4: report GBR on the SAME window set as FPT/Llama/Persistence so the
+    # metrics in results.json are comparable; row-wise kept as a secondary log.
+    rmse_all = np.sqrt(mean_squared_error(y_test, preds_c))
+    r2_all = r2_score(y_test, preds_c)
+    if te_starts is not None and len(te_starts) > 0:
+        wpos = te_starts + SEQ_LEN
+        actw = y_test[wpos]
+        predw = preds_c[wpos]
+        rmse = np.sqrt(mean_squared_error(actw, predw))
+        r2 = r2_score(actw, predw)
+        per_station = (_per_station_metrics(te_meta["station"][wpos], actw, predw)
+                       if te_meta is not None else {})
+        log._log(f"GBR (windows): RMSE={rmse:.4f}m R2={r2:.4f} — "
+                 f"all rows: RMSE={rmse_all:.4f}m R2={r2_all:.4f} "
+                 f"({n_viol} physics corrections / {len(preds)} rows)")
+    else:
+        rmse, r2 = rmse_all, r2_all
+        per_station = _per_station_metrics(te_meta["station"], y_test, preds_c) if te_meta is not None else {}
+        log._log(f"GBR: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds)} rows)")
 
     # Feature importance
     imp = pd.DataFrame({"feature": feat_cols, "importance": gbr.feature_importances_}).sort_values("importance", ascending=False)
@@ -926,6 +905,17 @@ def run_predict(args, LOG, ckpt_dir, device):
     if len(starts) == 0:
         LOG._log("FATAL: no valid prediction windows (data too short?)")
         sys.exit(1)
+    # D2: --predict-from keeps only windows whose forecast time is on/after the
+    # cutoff (operational rolling forecasts without re-featurizing a time range)
+    if args.predict_from:
+        cutoff = pd.Timestamp(args.predict_from)
+        forecast_times = feats_df.index[starts + SEQ_LEN + STEPS_AHEAD - 1]
+        keep = forecast_times >= cutoff
+        LOG._log(f"Predict-from {cutoff}: keeping {int(keep.sum()):,} of {len(starts):,} windows")
+        starts = starts[keep]
+        if len(starts) == 0:
+            LOG._log("FATAL: --predict-from leaves no windows")
+            sys.exit(1)
     te_meta = build_te_meta(feats_df, whth_ref, starts + SEQ_LEN - 1, starts + SEQ_LEN)
     LOG._log(f"Predict: {len(starts):,} windows across {len(blocks)} station block(s) "
              f"(rows not in any window act as context/warm-up only)")
@@ -1004,6 +994,12 @@ def main():
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--llama_batch_size", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=SEED, help="training RNG seed")
+    parser.add_argument("--config", default=None,
+                        help="optional JSON config; keys: epochs, batch_size, llama_batch_size, "
+                             "impute_max_gap, seed, split [train,val,test], buffer. CLI wins.")
+    parser.add_argument("--predict-from", default=None,
+                        help="predict mode only: keep windows whose forecast time >= this ISO timestamp")
     parser.add_argument("--hf_token", default=None)
     args = parser.parse_args()
 
@@ -1018,6 +1014,27 @@ def main():
     if torch.cuda.is_available():
         LOG._log(f"GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")
 
+    # M3: optional JSON config overlay — config provides defaults, CLI wins
+    # (a key is applied only if its CLI value still equals the parser default).
+    cfg = {}
+    cli_defaults = {"epochs": 80, "batch_size": 128, "llama_batch_size": 4,
+                    "impute_max_gap": IMPUTE_MAX_GAP_BINS, "seed": SEED}
+    if args.config:
+        with open(args.config) as f:
+            cfg = json.load(f)
+        for k, v in cfg.items():
+            if k in cli_defaults and getattr(args, k) == cli_defaults[k]:
+                setattr(args, k, v)
+                LOG._log(f"Config override: {k} = {v}")
+        for k in cfg:
+            if k not in cli_defaults and k not in ("split", "buffer"):
+                LOG._log(f"WARNING: unknown config key ignored: {k}")
+        LOG._log(f"Config file: {args.config}")
+
+    # R5: seed training RNGs (imputation keeps its own fixed seed)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
     if args.mode == "predict":
         run_predict(args, LOG, ckpt_dir, device)
         return
@@ -1031,14 +1048,21 @@ def main():
     # 2. Feature engineering
     feats_df, feat_cols, whth_ref, blocks = engineer_features(df, LOG)
 
-    # 3. Split
+    # 3. Split (M3: overridable via config "split"/"buffer")
     N = len(feats_df)
-    s80, s90 = int(0.80*N), int(0.90*N)
+    split_f = cfg.get("split", (0.80, 0.10, 0.10))
+    if not (isinstance(split_f, (list, tuple)) and len(split_f) == 3
+            and abs(sum(split_f) - 1.0) < 1e-6 and min(split_f) > 0):
+        LOG._log(f"FATAL: config 'split' must be 3 positive fractions summing to 1 (got {split_f})")
+        sys.exit(1)
+    buffer = int(cfg.get("buffer", BUFFER))
+    s80, s90 = int(split_f[0]*N), int((split_f[0]+split_f[1])*N)
+    LOG._log(f"Split: {list(split_f)} | buffer: {buffer} rows")
     X_all = feats_df[feat_cols].values.astype(np.float32)
     y_all = feats_df["WHTH_target"].values.astype(np.float32)
     X_train, y_train = X_all[:s80], y_all[:s80]
-    X_val,   y_val   = X_all[s80+BUFFER:s90], y_all[s80+BUFFER:s90]
-    X_test,  y_test  = X_all[s90+BUFFER:], y_all[s90+BUFFER:]
+    X_val,   y_val   = X_all[s80+buffer:s90], y_all[s80+buffer:s90]
+    X_test,  y_test  = X_all[s90+buffer:], y_all[s90+buffer:]
 
     scaler = StandardScaler()
     X_train_s = scaler.fit_transform(X_train)
@@ -1054,9 +1078,9 @@ def main():
 
     # Station-aware, time-contiguous window starts (local to each split slice)
     tr_starts = valid_window_starts(blocks, 0, s80, feats_df.index)
-    va_starts = valid_window_starts(blocks, s80+BUFFER, s90, feats_df.index) - (s80+BUFFER)
-    te_starts_g = valid_window_starts(blocks, s90+BUFFER, N, feats_df.index)
-    te_starts = te_starts_g - (s90+BUFFER)
+    va_starts = valid_window_starts(blocks, s80+buffer, s90, feats_df.index) - (s80+buffer)
+    te_starts_g = valid_window_starts(blocks, s90+buffer, N, feats_df.index)
+    te_starts = te_starts_g - (s90+buffer)
     if len(tr_starts) == 0 or len(va_starts) == 0 or len(te_starts) == 0:
         LOG._log(f"FATAL: no valid windows in a split (train={len(tr_starts)} "
                  f"val={len(va_starts)} test={len(te_starts)}) — data too short?")
@@ -1065,7 +1089,7 @@ def main():
 
     # Contiguity verification (regression check for the window semantics)
     all_starts_g = np.concatenate([tr_starts,
-                                   va_starts + (s80+BUFFER),
+                                   va_starts + (s80+buffer),
                                    te_starts_g])
     d_hours = feats_df.index.to_series().diff().dt.total_seconds().to_numpy(dtype=float) / 3600.0
     w_steps = np.concatenate([d_hours[s+1:s+SEQ_LEN] for s in all_starts_g]) if len(all_starts_g) else np.array([])
@@ -1075,8 +1099,17 @@ def main():
 
     # Physics/eval metadata (windows for FPT/Llama, rows for GBR)
     te_meta_win  = build_te_meta(feats_df, whth_ref, te_starts_g + SEQ_LEN - 1, te_starts_g + SEQ_LEN)
-    row_pos = np.arange(s90+BUFFER, N)
+    row_pos = np.arange(s90+buffer, N)
     te_meta_rows = build_te_meta(feats_df, whth_ref, row_pos, row_pos)
+
+    # D1: record which mooring blocks contribute to each split
+    split_by_mooring = {}
+    for bs, be, lab in blocks:
+        split_by_mooring[lab] = {
+            "train": int(max(0, min(be, s80) - bs)),
+            "val":   int(max(0, min(be, s90) - max(bs, s80+buffer))),
+            "test":  int(max(0, be - max(bs, s90+buffer))),
+        }
 
     # Persistence baseline (per-window, station-aware)
     pp = y_all[te_starts_g + SEQ_LEN - 1]
@@ -1099,7 +1132,7 @@ def main():
 
     if args.model in ("all", "gbr"):
         rmse, r2, ps = train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols,
-                                 ckpt_dir, LOG, te_meta_rows)
+                                 ckpt_dir, LOG, te_meta_rows, te_starts=te_starts)
         results["GradientBoosting"] = (rmse, r2)
         for lab, v in ps.items(): per_station.setdefault(lab, {})["GradientBoosting"] = v
 
@@ -1135,6 +1168,16 @@ def main():
         "n_qc_dropped": int(load_stats["n_qc_dropped"]),
         "moorings_in_data": int(load_stats["n_stations"]),
         "impute_max_gap_bins": int(args.impute_max_gap),
+        "seed": int(args.seed),
+        "epochs": int(args.epochs),
+        "batch_size": int(args.batch_size),
+        "llama_batch_size": int(args.llama_batch_size),
+        "split": [float(x) for x in split_f],
+        "buffer": int(buffer),
+        "train_start": str(feats_df.index[0]),
+        "train_end": str(feats_df.index[s80-1]),
+        "val_end": str(feats_df.index[s90-1]),
+        "split_by_mooring": split_by_mooring,
     }
     with open(os.path.join(args.output, "results.json"), "w") as f:
         json.dump(out_results, f, indent=2)

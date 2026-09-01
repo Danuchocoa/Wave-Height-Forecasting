@@ -26,7 +26,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.cluster.hierarchy import fclusterdata
+
+# Shared mooring clustering with the HPC pipeline (M2) — single source of truth
+HPC_SRC = Path(__file__).resolve().parent.parent / "hpc" / "src"
+sys.path.insert(0, str(HPC_SRC))
+from moorings import assign_moorings, MOORING_TOL_DEG, MOORING_PREC, NO_COORD_STATION as NO_COORD
 
 ROOT = Path(__file__).resolve().parent          # scripts/
 REPO = ROOT.parent                               # repo root
@@ -37,41 +41,6 @@ REQUIRED_COLS = ["TIME", "WHTH", "WHTE", "WMSH", "WWSH", "SWSH", "WPPE", "WWPP",
                  "SWPP", "WPTH", "WPMH", "WPTE", "WPDI", "WWPD", "SWPD", "DEPTH",
                  "LATITUDE", "LONGITUDE"]
 
-# Same mooring-clustering semantics as hpc/src/run_pipeline.py::assign_moorings
-# (kept local on purpose — the adapter must stay dependency-free from the hpc/
-# tree; must stay in sync, see M2 in hpc/PIPELINE_AUDIT.md)
-MOORING_TOL_DEG = 0.01
-MOORING_PREC = 3
-NO_COORD = "no_coords"
-
-
-def assign_moorings(df):
-    """Cluster rounded (LAT, LON) pairs into moorings (complete linkage,
-    MOORING_TOL_DEG). Returns (mooring ids per row, mooring_map, labels)."""
-    df = df.copy()
-    lat = df["LATITUDE"].round(MOORING_PREC)
-    lon = df["LONGITUDE"].round(MOORING_PREC)
-    coord_ok = lat.notna() & lon.notna()
-    keys = [NO_COORD] * len(df)
-    mooring_map = {}
-    labels = {}
-    if coord_ok.any():
-        pts = df.loc[coord_ok, ["LATITUDE", "LONGITUDE"]].round(MOORING_PREC).drop_duplicates()
-        pts_arr = pts.to_numpy()
-        ids = fclusterdata(pts_arr, t=MOORING_TOL_DEG, criterion="distance")
-        point_to_id = {}
-        centroids = {}
-        for p, i in zip(pts_arr, ids):
-            i = int(i)
-            point_to_id[tuple(p)] = i
-            centroids.setdefault(i, []).append(p)
-        centroids = {i: np.mean(v, axis=0) for i, v in centroids.items()}
-        keys = [point_to_id.get((a, b), NO_COORD) if ok else NO_COORD
-                for a, b, ok in zip(lat, lon, coord_ok)]
-        for i, (clat, clon) in centroids.items():
-            labels[i] = f"m{i:02d}_{clat:.3f}_{clon:.3f}"
-        mooring_map = {p: (i, labels[i]) for p, i in point_to_id.items()}
-    return keys, mooring_map, labels
 
 
 def run_merge():
@@ -134,8 +103,9 @@ def main():
     n_before = len(df)
     df = df.dropna(subset=["LATITUDE", "LONGITUDE"])
     n_dropped = n_before - len(df)
-    keys, mooring_map, labels = assign_moorings(df)
-    df["_mooring"] = keys
+    df, mooring_map = assign_moorings(df)
+    df["_mooring"] = df["station_key"]
+    labels = {i: lab for _p, (i, lab) in mooring_map.items()}
     stations = df.groupby("_mooring", sort=False)
 
     # ----------------------------------------------------------- station filter
@@ -150,7 +120,7 @@ def main():
         if target is None:
             print("ERROR: --station point not near any mooring. Available moorings:")
             for key, lab in sorted(labels.items()):
-                n = int((keys.count(key)) if hasattr(keys, "count") else sum(1 for k in keys if k == key))
+                n = int((df["_mooring"] == key).sum())
                 print(f"  {lab:28s} {n:,} rows")
             sys.exit(1)
         df = df[df["_mooring"] == target[0]]
@@ -161,7 +131,15 @@ def main():
 
     # ------------------------------------------------------------------ export
     out_path = Path(args.output) / "cleaned_data_merged.csv"
-    df = df.sort_values("TIME").drop(columns=["_mooring"])
+    # N8: drop the partial-coverage anomaly columns (step1 ran on one source
+    # file only — 17,815 NaN) and the internal mooring bookkeeping columns;
+    # the pipeline does not consume any of them.
+    dropped_extra = [c for c in ("anomaly_score", "anomaly_flag", "anomaly_score_z")
+                     if c in df.columns]
+    if dropped_extra:
+        print(f"NOTE: dropping partial-coverage anomaly columns from the HPC contract: {dropped_extra}")
+    df = df.sort_values("TIME").drop(columns=["_mooring", "station_key", "station_label"]
+                                     + dropped_extra)
     df.to_csv(out_path, index=False)
 
     print("=" * 70)
