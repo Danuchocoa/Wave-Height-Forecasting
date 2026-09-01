@@ -355,6 +355,10 @@ AFTER the v2.3 low fixes (same file, same venv):
   └─ engineer_features         109,426 samples, 35 features (n_samples_in_bin
                                added), 4 mooring blocks — windows and
                                contiguity unchanged (107,601, 0 violations)
+  └─ v2.3 real train (GBR, CPU, 43 min): RMSE=0.2303 m R2=0.5553 (window
+                               basis) — consistent with v2.2; split_by_mooring
+                               in config shows mooring m02 carries val+test
+                               (the documented global-split caveat, D1)
 ```
 
 The 4-day-window assumption is now true by construction, the flagship mooring
