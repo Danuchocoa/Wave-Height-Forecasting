@@ -127,7 +127,8 @@ try:
 
     # predict-flow sanity: load GBR + scaler, predict window rows (like run_predict)
     joblib.dump(scaler, os.path.join(tmpdir, "scaler.pkl"))
-    gbr = joblib.load(os.path.join(tmpdir, "gbr_model.pkl"))
+    loaded_gbr = joblib.load(os.path.join(tmpdir, "gbr_model.pkl"))
+    gbr = loaded_gbr["model"] if isinstance(loaded_gbr, dict) and "model" in loaded_gbr else loaded_gbr
     X_all_s = scaler.transform(X_all)
     raw = gbr.predict(X_all_s[starts_g + SEQ_LEN - 1]).astype(float)
     c, v = physics_correct(float(raw[0]), peak_period=6.0, depth=28.0,

@@ -25,8 +25,7 @@ Requirements:
 Sources: UQ RCC hpc-docs (Bunya-User-Guide.md, conda-environment.md)
 """
 
-import argparse, os, sys, time, json, math, gc, warnings
-from pathlib import Path
+import argparse, os, sys, time, json, math, gc, hashlib, warnings
 from datetime import datetime
 
 import joblib
@@ -87,10 +86,6 @@ if not preflight_check():
 # Now safe to import everything
 import numpy as np
 import pandas as pd
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import seaborn as sns
 
 import torch
 import torch.nn as nn
@@ -101,7 +96,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import GradientBoostingRegressor
-from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+from sklearn.metrics import r2_score, mean_squared_error
 from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
 
 warnings.filterwarnings("ignore")
@@ -114,13 +109,24 @@ class Logger:
     def __init__(self, log_path=None):
         self.start_time = time.time()
         self.log_path = log_path
+        # O5: single file handle for the session (was open/close per line)
+        self._fh = open(log_path, "a") if log_path else None
         self._log(f"SESSION START {datetime.now().isoformat()}")
     def _log(self, msg):
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{stamp}] {msg}"
         print(line, flush=True)
-        if self.log_path:
-            with open(self.log_path, "a") as f: f.write(line + "\n")
+        if self._fh:
+            self._fh.write(line + "\n")
+            self._fh.flush()
+    def warn(self, msg):
+        self._log(f"WARNING: {msg}")
+    def error(self, msg):
+        self._log(f"ERROR: {msg}")
+    def close(self):
+        if self._fh:
+            self._fh.close()
+            self._fh = None
     def elapsed(self):
         e = time.time() - self.start_time
         h, m = divmod(e, 3600); m, s = divmod(m, 60)
@@ -160,6 +166,14 @@ IMPUTE_MAX_GAP_BINS = 12   # 24 h
 WINDOW_MAX_STEP_H   = 3.0  # contiguity tolerance for 2h-cadence windows
 SEED                = 42
 
+# D5: feature-columns fingerprint embedded in checkpoints and validated on
+# load — set by main()/run_predict() before training/loading
+CURRENT_FEATURE_COLS_SHA = ""
+
+
+def _feature_cols_sha(feat_cols):
+    return hashlib.sha256(json.dumps(list(feat_cols)).encode()).hexdigest()[:12]
+
 # =============================================================================
 # DATA LOADING
 # =============================================================================
@@ -198,6 +212,16 @@ def load_and_impute(data_path, log, station_filter=None, no_impute=False,
     df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
     df = df.set_index("TIME").sort_index()
     log._log(f"Loaded: {len(df):,} records, {df.shape[1]} cols")
+
+    # D6: coerce wave columns to numeric — a CSV with object-dtype wave vars
+    # (e.g. mixed string dtypes after a manual edit) would otherwise crash
+    # inside resample() with an opaque error
+    wave_cols = [c for c in list(FEATURE_BASE) + DIR_VARS + ["WHTH", "WHTE", "WMSH"]
+                 if c in df.columns and df[c].dtype == object]
+    if wave_cols:
+        for c in wave_cols:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        log._log(f"Dtype coercion: fixed {len(wave_cols)} object-dtype wave columns: {wave_cols}")
 
     n_qc_dropped = 0
     if "WHTH_quality_control" in df.columns and not no_qc_filter:
@@ -325,6 +349,9 @@ def _engineer_station_block(sub, log):
     sub = sub.sort_index()
     whth_2h = sub["WHTH"].resample("2h").mean()
     feats = sub[[c for c in FEATURE_BASE if c in sub.columns]].resample("2h").mean()
+    # N9: per-bin sample count lets the model see the sampling regime
+    # (10-min bursts vs 1-h vs 2-h cadence averaged into the same bin)
+    feats["n_samples_in_bin"] = sub["WHTH"].resample("2h").count()
 
     # delta_H
     for v in ["WHTE", "WMSH"]:
@@ -412,16 +439,35 @@ def engineer_features(df, log):
 # =============================================================================
 
 def physics_correct(whth_pred, peak_period=None, depth=None, whth_current=None):
-    c = float(whth_pred); v = 0
-    if c < 0: c = 0.0; v += 1
-    if peak_period and peak_period > 0.5:
-        mx = (1.0/7.0) * G * peak_period**2 / (2*np.pi)
-        if c > mx: c = mx; v += 1
-    if depth and depth > 0:
-        if c > 0.78 * depth: c = 0.78 * depth; v += 1
-    if whth_current is not None and abs(c - whth_current) > 1.5:
-        c = whth_current + np.sign(c - whth_current) * 1.5; v += 1
-    return c, v
+    """P3: vectorized over arrays; returns (float, int) for scalar input and
+    (ndarray, ndarray) for array input (n_violations per element)."""
+    c = np.asarray(whth_pred, dtype=float)
+    scalar = c.ndim == 0
+    v = np.zeros(c.shape, dtype=int)
+
+    neg = c < 0
+    c = np.where(neg, 0.0, c); v += neg.astype(int)
+
+    if peak_period is not None:
+        pp = np.asarray(peak_period, dtype=float)
+        mask = pp > 0.5
+        mx = np.where(mask, (1.0/7.0) * G * pp**2 / (2*np.pi), np.inf)
+        over = c > mx
+        c = np.minimum(c, mx); v += over.astype(int)
+
+    if depth is not None:
+        d = np.asarray(depth, dtype=float)
+        cap = np.where(d > 0, 0.78 * d, np.inf)
+        over = c > cap
+        c = np.minimum(c, cap); v += over.astype(int)
+
+    if whth_current is not None:
+        wc = np.asarray(whth_current, dtype=float)
+        over = np.abs(c - wc) > 1.5
+        c = np.where(over, wc + np.sign(c - wc) * 1.5, c)
+        v += over.astype(int)
+
+    return (float(c), int(v)) if scalar else (c, v)
 
 # =============================================================================
 # MODEL: FastPatchTransformer
@@ -574,7 +620,10 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
         v_l /= len(v_ldr); hist["val"].append(v_l); sched.step(v_l)
 
         improved = v_l < best_val
-        if improved: best_val = v_l; pat = 0; _atomic_save(model.state_dict(), best_path)
+        if improved:
+            best_val = v_l; pat = 0
+            _atomic_save({"model": model.state_dict(), "n_feat": n_feat,
+                          "feature_cols_sha": CURRENT_FEATURE_COLS_SHA}, best_path)
         else: pat += 1
 
         ckpt = {"epoch": ep, "model": model.state_dict(), "optimizer": optim.state_dict(),
@@ -587,7 +636,8 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
         clear_memory()
 
     try:
-        model.load_state_dict(torch.load(best_path, weights_only=True))
+        ck = torch.load(best_path, weights_only=True)
+        model.load_state_dict(ck["model"] if isinstance(ck, dict) and "model" in ck else ck)
     except Exception as e:
         log._log(f"WARNING: could not load best checkpoint ({str(e)[:120]}); using final weights")
     model.eval()
@@ -596,14 +646,12 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
         for x, y in te_ldr: preds.extend(model(x.to(device)).cpu().numpy()); acts.extend(y.numpy())
     preds = np.array(preds); acts = np.array(acts)
 
-    # Physics correction with raw peak period/depth per window (Stokes/McCowan)
-    preds_c = []; n_viol = 0
-    for i, p in enumerate(preds):
-        pc, v = physics_correct(p,
-                                peak_period=(te_meta["wppe"][i] if te_meta["wppe"] is not None else None),
-                                depth=(te_meta["depth"][i] if te_meta["depth"] is not None else None),
-                                whth_current=te_meta["whth_current"][i])
-        preds_c.append(pc); n_viol += v
+    # Physics correction with raw peak period/depth per window (vectorized)
+    preds_c, viol = physics_correct(preds,
+                                    peak_period=te_meta["wppe"],
+                                    depth=te_meta["depth"],
+                                    whth_current=te_meta["whth_current"])
+    n_viol = int(np.asarray(viol).sum())
     preds_c = np.array(preds_c)
 
     rmse = np.sqrt(mean_squared_error(acts, preds_c)); r2 = r2_score(acts, preds_c)
@@ -630,7 +678,9 @@ def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_
     log._log(f"GBR best: {search.best_params_}")
 
     gbr = search.best_estimator_
-    joblib.dump(gbr, os.path.join(out_dir, "gbr_model.pkl"))
+    joblib.dump({"model": gbr, "n_feat": len(feat_cols),
+                 "feature_cols_sha": _feature_cols_sha(feat_cols)},
+                os.path.join(out_dir, "gbr_model.pkl"))
     log._log(f"GBR model saved: {os.path.join(out_dir, 'gbr_model.pkl')}")
 
     preds = gbr.predict(X_test_s)
@@ -640,15 +690,15 @@ def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_
         log._log(f"FATAL: train_gbr expects row-aligned te_meta "
                  f"({len(preds)} test rows, got {len(te_meta['whth_current'])} meta entries)")
         sys.exit(1)
-    # Physics correction per row (GBR predicts per row, not per window)
-    preds_c = []; n_viol = 0
-    for i, p in enumerate(preds):
-        pc, v = physics_correct(p,
-                                peak_period=(te_meta["wppe"][i] if te_meta is not None and te_meta["wppe"] is not None else None),
-                                depth=(te_meta["depth"][i] if te_meta is not None and te_meta["depth"] is not None else None),
-                                whth_current=(te_meta["whth_current"][i] if te_meta is not None else y_test[max(0, i-1)]))
-        preds_c.append(pc); n_viol += v
-    preds_c = np.array(preds_c)
+    # Physics correction per row (GBR predicts per row, not per window; vectorized)
+    if te_meta is not None:
+        wppe, depth = te_meta["wppe"], te_meta["depth"]
+        wc = te_meta["whth_current"]
+    else:
+        wppe = depth = None
+        wc = np.concatenate([[y_test[0]], y_test[:-1]]) if len(y_test) else np.array([])
+    preds_c, viol = physics_correct(preds, peak_period=wppe, depth=depth, whth_current=wc)
+    n_viol = int(np.asarray(viol).sum())
 
     # D4: report GBR on the SAME window set as FPT/Llama/Persistence so the
     # metrics in results.json are comparable; row-wise kept as a secondary log.
@@ -807,7 +857,9 @@ def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
             improved=v2_l<best_v2
             if improved:
                 best_v2=v2_l; pat2=0
-                _atomic_save({"epoch": ep, "model": _trainable_sd(pllama), "best_val": best_v2}, best_path)
+                _atomic_save({"epoch": ep, "model": _trainable_sd(pllama), "best_val": best_v2,
+                              "n_feat": X_train_s.shape[1],
+                              "feature_cols_sha": CURRENT_FEATURE_COLS_SHA}, best_path)
             else: pat2+=1
             log._log(f"LLAMA Ep {ep+1:3d} Tr {tr2:.6f} Val {v2_l:.6f} RMSE {math.sqrt(v2_l):.4f} {'*BEST*' if improved else ''}")
             if (ep+1)>=MIN_LLM and pat2>=PAT_LLM:
@@ -825,15 +877,12 @@ def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
             for x,y in te2: preds2.extend(pllama(x.to(device)).cpu().numpy()); acts2.extend(y.numpy())
         preds2=np.array(preds2); acts2=np.array(acts2)
 
-        # Physics correction with raw peak period/depth per window (Stokes/McCowan)
-        preds2_c=[]; n_viol=0
-        for i,p in enumerate(preds2):
-            pc,v=physics_correct(p,
-                                 peak_period=(te_meta["wppe"][i] if te_meta["wppe"] is not None else None),
-                                 depth=(te_meta["depth"][i] if te_meta["depth"] is not None else None),
-                                 whth_current=te_meta["whth_current"][i])
-            preds2_c.append(pc); n_viol+=v
-        preds2_c=np.array(preds2_c)
+        # Physics correction with raw peak period/depth per window (vectorized)
+        preds2_c, viol = physics_correct(preds2,
+                                         peak_period=te_meta["wppe"],
+                                         depth=te_meta["depth"],
+                                         whth_current=te_meta["whth_current"])
+        n_viol = int(np.asarray(viol).sum())
         rmse=np.sqrt(mean_squared_error(acts2,preds2_c)); r2=r2_score(acts2,preds2_c)
         per_station = _per_station_metrics(te_meta["station"], acts2, preds2_c)
         log._log(f"LLAMA: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds2)} windows)")
@@ -891,6 +940,22 @@ def run_predict(args, LOG, ckpt_dir, device):
         sys.exit(1)
     feat_cols = saved_cols
     n_feat = len(feat_cols)
+    global CURRENT_FEATURE_COLS_SHA
+    CURRENT_FEATURE_COLS_SHA = _feature_cols_sha(feat_cols)
+
+    # D5: validate checkpoint metadata before the confusing shape errors
+    def _check_ckpt_meta(meta_dict, what):
+        if not isinstance(meta_dict, dict):
+            return  # legacy format without metadata — shape check still applies below
+        sha = meta_dict.get("feature_cols_sha")
+        nf = meta_dict.get("n_feat")
+        if sha and sha != CURRENT_FEATURE_COLS_SHA:
+            LOG._log(f"FATAL: {what} was trained on a different feature set "
+                     f"(sha {sha} vs current {CURRENT_FEATURE_COLS_SHA})")
+            sys.exit(1)
+        if nf is not None and int(nf) != n_feat:
+            LOG._log(f"FATAL: {what} expects {int(nf)} features but data has {n_feat}")
+            sys.exit(1)
 
     scaler = joblib.load(scaler_path)
     if getattr(scaler, "n_features_in_", n_feat) != n_feat:
@@ -921,11 +986,15 @@ def run_predict(args, LOG, ckpt_dir, device):
              f"(rows not in any window act as context/warm-up only)")
 
     if args.model == "gbr":
-        gbr = joblib.load(model_files["gbr"])
+        loaded = joblib.load(model_files["gbr"])
+        _check_ckpt_meta(loaded, "gbr_model.pkl")
+        gbr = loaded["model"] if isinstance(loaded, dict) and "model" in loaded else loaded
         raw = gbr.predict(X_s[starts + SEQ_LEN - 1]).astype(float)
     elif args.model == "fpt":
         model = FastPatchTransformer(n_feat).to(device)
-        model.load_state_dict(torch.load(model_files["fpt"], weights_only=True))
+        ck = torch.load(model_files["fpt"], weights_only=True)
+        _check_ckpt_meta(ck, "fpt_best.pt")
+        model.load_state_dict(ck["model"] if isinstance(ck, dict) and "model" in ck else ck)
         model.eval()
         te_ds = SeqDataset(X_s, y_placeholder, valid=starts)
         te_ldr = DataLoader(te_ds, 128, shuffle=False)
@@ -936,6 +1005,7 @@ def run_predict(args, LOG, ckpt_dir, device):
     else:  # llama
         pllama = build_pllama(n_feat, args.hf_token, device, LOG)
         ck = torch.load(model_files["llama"], weights_only=True)
+        _check_ckpt_meta(ck, "pllama_best.pt")
         ck_model = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
         tr_names = {n for n, p in pllama.named_parameters() if p.requires_grad}
         pllama.load_state_dict({k: v for k, v in ck_model.items() if k in tr_names}, strict=False)
@@ -947,13 +1017,11 @@ def run_predict(args, LOG, ckpt_dir, device):
             for x, _ in te_ldr: raw.extend(pllama(x.to(device)).cpu().numpy())
         raw = np.array(raw)
 
-    preds_c = []; n_viol = []
-    for i, p in enumerate(raw):
-        pc, v = physics_correct(float(p),
-                                peak_period=(te_meta["wppe"][i] if te_meta["wppe"] is not None else None),
-                                depth=(te_meta["depth"][i] if te_meta["depth"] is not None else None),
-                                whth_current=float(te_meta["whth_current"][i]))
-        preds_c.append(pc); n_viol.append(v)
+    preds_c, viol = physics_correct(np.asarray(raw, dtype=float),
+                                    peak_period=te_meta["wppe"],
+                                    depth=te_meta["depth"],
+                                    whth_current=te_meta["whth_current"])
+    n_viol = list(np.asarray(viol))
 
     out = pd.DataFrame({
         "TIME": feats_df.index[starts + SEQ_LEN + STEPS_AHEAD - 1],
@@ -1047,6 +1115,8 @@ def main():
 
     # 2. Feature engineering
     feats_df, feat_cols, whth_ref, blocks = engineer_features(df, LOG)
+    global CURRENT_FEATURE_COLS_SHA
+    CURRENT_FEATURE_COLS_SHA = _feature_cols_sha(feat_cols)
 
     # 3. Split (M3: overridable via config "split"/"buffer")
     N = len(feats_df)
@@ -1122,12 +1192,16 @@ def main():
     per_station = {lab: {"Persistence": v} for lab, v in per_station_p.items()}
 
     # 4. Train models
+    fpt_hist = None
     if args.model in ("all", "fpt"):
         rmse, r2, hist, ps = train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
                                        device, ckpt_dir, LOG, te_meta_win,
                                        epochs=args.epochs, batch_size=args.batch_size,
                                        tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts)
         results["FastPatchTransformer"] = (rmse, r2)
+        # M5: the training history is now recorded instead of discarded
+        fpt_hist = {"train": [float(x) for x in hist["train"]],
+                    "val": [float(x) for x in hist["val"]]}
         for lab, v in ps.items(): per_station.setdefault(lab, {})["FastPatchTransformer"] = v
 
     if args.model in ("all", "gbr"):
@@ -1178,6 +1252,7 @@ def main():
         "train_end": str(feats_df.index[s80-1]),
         "val_end": str(feats_df.index[s90-1]),
         "split_by_mooring": split_by_mooring,
+        "fpt_history": fpt_hist,
     }
     with open(os.path.join(args.output, "results.json"), "w") as f:
         json.dump(out_results, f, indent=2)
