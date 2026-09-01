@@ -118,20 +118,30 @@ rsync -avzP USERNAME@bunya:/scratch/user/USERNAME/imos_wave/outputs/ ./results/
 
 ## Multi-Station Support
 
-The pipeline trains on **all stations** by default (67 in the merged dataset):
+The pipeline trains on **all moorings** by default. Station identity is
+coordinate-based clustering (complete linkage at 0.01° ≈ 1 km) that merges GPS
+micro-variants between deployments into physical moorings — the merged dataset
+clusters into **7 moorings** (4 with WHTH data; 3 southern QLD moorings have
+zero WHTH records and contribute nothing). DEPTH is a feature, not identity.
 
-- Station key = rounded `(LATITUDE, LONGITUDE, DEPTH)`; feature engineering
-  (lags, rolling stats, target) is computed per station block, and sequence
-  windows are constrained to never span station boundaries.
-- Per-station metrics are reported in `results.json` under `per_station`.
+- Feature engineering (lags, rolling stats, target) is computed per mooring
+  block, and sequence windows are **time-contiguous**: every step inside a
+  48-step window must be ≤ 3 h apart, so a window is genuinely a 4-day span.
+- Short data gaps (≤ `--impute-max-gap` bins, default 12 = 24 h) are filled by
+  gap-aware climatology imputation; long deployment gaps are left alone.
+  Disable with `--no-impute`.
+- Rows with `WHTH_quality_control` ∈ {2,3,4} (bad/probably-bad/raw) are
+  dropped on load; keep them with `--no-qc-filter`.
+- Per-mooring metrics are reported in `results.json` under `per_station`.
 - The original single-station regime is reproducible with:
-  `--station "-19.3 147.62 28"`.
+  `--station "-19.3 147.62 28"` (the point is mapped to its mooring cluster).
 
 > **Benchmark comparability:** the results table below was produced by the
-> single-station regime (station −19.3, 147.62, 28). Multi-station pooled
-> metrics are not directly comparable to it — and the feature matrix now also
-> includes LATITUDE/LONGITUDE, so checkpoints trained before this migration
-> are incompatible (retrain required).
+> pre-migration single-station pipeline on a curated continuous series — it is
+> not reproducible from the current merged dataset and is kept for reference
+> only. The feature matrix includes LATITUDE/LONGITUDE and station semantics
+> changed with the mooring clustering (v2.1), so checkpoints trained before
+> this migration are incompatible (retrain required).
 
 ## HPC Quickstart (Bunya)
 

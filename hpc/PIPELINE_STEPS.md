@@ -15,31 +15,43 @@ the top of `run_pipeline.py` and `README.md` for full CLI examples.
 
 ## DATA LOADING
 
-**Function:** `load_and_impute(data_path, log, station_filter=None)`
+**Function:** `load_and_impute(data_path, log, station_filter=None, no_impute=False,
+impute_max_gap=12, no_qc_filter=False)`
 
 1. Reads the CSV (`low_memory=False`, empty strings → NaN), converts `TIME`
    to datetime, sets it as the index, sorts chronologically.
-2. **Station assignment** — `_add_station_key()`: each row gets a
-   `station_key` = rounded `(LATITUDE, LONGITUDE, DEPTH)` (3 dp / 3 dp /
-   whole metres) and a `station_label` like `-19.300_147.620_28`.
-   - Missing LAT/LON columns → the file is treated as one station
-     (`0.0, 0.0`) with a warning (old single-station CSVs keep working).
-   - NaN-coordinate rows are dropped and counted.
-   - NaN DEPTH → per-location median → global median → 0.0.
-3. **Optional `--station "LAT LON [DEPTH]"` filter** (new): keeps only rows
-   whose rounded key matches; exits with a list of available stations if
-   nothing matches. Reproduces the original single-station regime.
-4. **Climatology imputation** (per-station, per-year):
-   - For each station, years 2007–2025 that have records but *zero* valid
-     WHTH are synthesized at 2h cadence.
-   - Reference statistics: that station's own 2011–2014 monthly
-     mean/std; falls back to global 2011–2014 stats if the station has
-     < 2 monthly groups; skipped if there is no reference data anywhere.
+2. **QC filtering** (v2.1): rows with `WHTH_quality_control ∈ {2,3,4}`
+   (bad / probably bad / raw) are dropped and counted; disable with
+   `--no-qc-filter`.
+3. **Mooring identity** — `assign_moorings()` (v2.1): complete-linkage
+   clustering (`fclusterdata`, `MOORING_TOL_DEG = 0.01°` ≈ 1 km) of rounded
+   3-dp coordinate pairs merges GPS micro-variants (deployment drift) into
+   physical moorings. `station_key` is the int mooring id; `station_label`
+   is `m{id}_{lat:.3f}_{lon:.3f}`. **DEPTH is not part of identity** — it is
+   a time-varying measurement and stays a feature. The mooring table (id,
+   centroid, rows, WHTH coverage) is logged so the grouping is auditable.
+   - Rows with NaN coordinates → `no_coords` sentinel.
+   - The merged dataset clusters into 7 moorings; 3 of them (southern QLD)
+     have zero WHTH records and contribute nothing to training.
+4. **Optional `--station "LAT LON [DEPTH]"` filter**: maps the given point
+   through the same clustering (DEPTH argument accepted but ignored, with a
+   NOTE); exits with the available mooring list if nothing matches.
+   Reproduces the original single-station regime.
+5. **Gap-aware imputation** (v2.1, replaces the whole-year synthesis):
+   - Per mooring, resample WHTH to 2h and find NaN stretches (empty bins)
+     that are **interior** (data on both sides) and ≤ `--impute-max-gap`
+     bins (default 12 = 24 h). Long gaps (deployments) are left alone;
+     disable entirely with `--no-impute`.
+   - Reference statistics: station's 2011–2014 monthly stats → station
+     all-years → global 2011–2014 fallback (`_monthly_ref_stats`).
    - Synthetic value: `max(0.03, mu_monthly + 0.6 * sigma_monthly * N(0,1))`
-     (seed 42). Companion fields are derived (`WWSH = 0.75·WHTH`, etc.) and
-     rows are stamped with the **station's real** coordinates/depth (the
-     original code hardcoded one mooring: -19.3 / 147.62 / 28.0).
-   - All rows carry `_is_imputed` (True only for synthesized rows).
+     (seed 42). **All feature columns** are synthesized (`_synthetic_row`:
+     WWSH, SWSH, WPPE, WPTH, WPMH, WPTE, WHTE, WMSH, WWPP, SWPP + direction
+     station-medians) so imputed rows survive feature engineering, and rows
+     carry their mooring's key/label.
+   - Synthetic rows only fill bins real rows don't occupy — no bin
+     contamination. Counts reported in `results.json["config"]`
+     (`n_imputed`, `imputed_fraction`).
 
 ## FEATURE ENGINEERING
 
@@ -73,10 +85,15 @@ Returns `(feats_df, feat_cols, whth_ref, blocks)`:
 **Split & scaling** (in `main`):
 - Chronological **80/10/10** split with `BUFFER = 48` rows (~4 days) between
   train/val and val/test (temporal-leakage isolation).
-- **Station-aware windows** — `valid_window_starts(blocks, a, b)`: a window
-  start is valid only if rows `s..s+48` all lie inside one station block and
-  inside the split range. `SeqDataset` accepts an explicit `valid` list of
-  starts (backward compatible with the legacy contiguous mode).
+- **Station-aware, time-contiguous windows** (v2.1) —
+  `valid_window_starts(blocks, a, b, index, max_step_h=3.0)`: a window start
+  is valid only if rows `s..s+47` all lie inside one mooring block, inside
+  the split range, **and every consecutive step inside the window is ≤ 3 h**
+  (2h cadence + tolerance, via `sliding_window_view` over a gap mask). The
+  48-step window is now genuinely a 4-day contiguous span. `SeqDataset`
+  accepts an explicit `valid` list of starts (backward compatible with the
+  legacy contiguous mode). Train mode logs a "Window contiguity check"
+  verification line.
 - `StandardScaler` fit on train only; `scaler.pkl` + `feature_cols.json`
   saved to `checkpoints/` for predict mode.
 
@@ -116,8 +133,14 @@ Lightweight CPU/GPU-friendly transformer for continuous sequences.
 - **Training:** AdamW (`lr=1e-3`, weight decay `1e-4`), MSELoss, gradient
   clipping 1.0, `ReduceLROnPlateau` (factor 0.5, patience 5), early stop at
   patience 10. `--epochs` (default 80) and `--batch_size` (default 128).
-- **Checkpoints:** `fpt_epoch.pt` (full: model+optimizer+scheduler, every
-  epoch) and `fpt_best.pt` (best state_dict) in `checkpoints/`.
+- **Checkpoints (atomic, v2.1):** `fpt_epoch.pt` (full:
+  model+optimizer+scheduler, every epoch) and `fpt_best.pt` (best
+  state_dict) in `checkpoints/`, written via `_atomic_save` (temp file +
+  `os.replace` — a walltime kill can't corrupt them).
+- **Resume (v2.1):** if `fpt_epoch.pt` exists, training resumes from
+  `epoch+1` with the saved optimizer/scheduler/best-val (guarded, falls back
+  to from-scratch on any error). The final best-checkpoint load is likewise
+  guarded ("using final weights" fallback).
 
 ## MODEL: Gradient Boosting
 
@@ -205,11 +228,15 @@ and predict) — `train_llama(...)`
 --checkpoint_dir DIR       default: --output/checkpoints
 --mode train|predict       default: train
 --model all|fpt|gbr|llama  train: any (default all); predict: fpt|gbr|llama
---station "LAT LON [DEP]"  optional single-station filter
+--station "LAT LON [DEP]"  optional single-mooring filter (DEPTH ignored)
+--no-impute                disable short-gap imputation entirely
+--impute-max-gap N         max empty 2h-bin gap to impute (default 12 = 24 h)
+--no-qc-filter             keep rows with WHTH_quality_control in {2,3,4}
 --epochs N                 FPT ceiling (train); Llama ceiling (train)
 --batch_size N             FPT batch size
 --llama_batch_size N       Llama batch size
---hf_token TOKEN           HuggingFace token (Llama only)
+--hf_token TOKEN           HuggingFace token (Llama only — prefer the
+                           HF_TOKEN env var; never on a SLURM command line)
 ```
 
 **Flow (train):** preflight import check (HF packages optional → Llama
