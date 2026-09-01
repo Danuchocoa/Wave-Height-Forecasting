@@ -552,6 +552,7 @@ def build_te_meta(feats_df, whth_ref, positions, whth_positions):
         "depth":  feats_df["DEPTH"].iloc[pos].to_numpy(dtype=float) if "DEPTH" in feats_df.columns else None,
         "whth_current": whth_ref.iloc[wpos].to_numpy(dtype=float),
         "station": feats_df["station_label"].iloc[pos].to_numpy(),
+        "time":   feats_df.index[wpos],   # forecast timestamp of each sample (for report CSVs)
     }
 
 def _per_station_metrics(station_labels, acts, preds):
@@ -570,7 +571,7 @@ def _per_station_metrics(station_labels, acts, preds):
 
 def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_dir, log,
               te_meta, epochs=80, batch_size=128,
-              tr_starts=None, va_starts=None, te_starts=None):
+              tr_starts=None, va_starts=None, te_starts=None, preds_path=None):
     BS=batch_size; LR=1e-3; EP=epochs; PAT=10
     t_ds = SeqDataset(X_train_s, y_train, valid=tr_starts)
     v_ds = SeqDataset(X_val_s, y_val, valid=va_starts)
@@ -587,7 +588,7 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(optim, mode='min', factor=0.5, patience=5)
     crit = nn.MSELoss()
 
-    best_val = float("inf"); pat = 0; hist = {"train":[], "val":[]}
+    best_val = float("inf"); pat = 0; hist = {"train":[], "val":[], "lr":[]}
     ckpt_path = os.path.join(out_dir, "fpt_epoch.pt")
     best_path = os.path.join(out_dir, "fpt_best.pt")
 
@@ -618,6 +619,7 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
         with torch.no_grad():
             for x, y in v_ldr: v_l += crit(model(x.to(device)), y.to(device)).item()
         v_l /= len(v_ldr); hist["val"].append(v_l); sched.step(v_l)
+        hist["lr"].append(float(optim.param_groups[0]["lr"]))
 
         improved = v_l < best_val
         if improved:
@@ -657,6 +659,13 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
     rmse = np.sqrt(mean_squared_error(acts, preds_c)); r2 = r2_score(acts, preds_c)
     per_station = _per_station_metrics(te_meta["station"], acts, preds_c)
     log._log(f"FPT: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds)} windows)")
+    if preds_path:
+        pd.DataFrame({
+            "TIME": te_meta["time"], "station": te_meta["station"],
+            "WHTH_pred_raw": preds, "WHTH_pred_corrected": preds_c,
+            "n_violations": viol, "WHTH_actual": acts,
+        }).to_csv(preds_path, index=False)
+        log._log(f"Test predictions saved: {preds_path}")
     clear_memory()
     return rmse, r2, hist, per_station
 
@@ -665,7 +674,7 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
 # =============================================================================
 
 def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_meta=None,
-              te_starts=None):
+              te_starts=None, preds_path=None):
     param_dist = {"n_estimators":[300,500,700],"max_depth":[4,5,7],
                   "learning_rate":[0.01,0.03,0.05],"subsample":[0.7,0.8,1.0],"min_samples_leaf":[5,10,20]}
     gbr_base = GradientBoostingRegressor(random_state=42)
@@ -723,6 +732,19 @@ def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_
     # Feature importance
     imp = pd.DataFrame({"feature": feat_cols, "importance": gbr.feature_importances_}).sort_values("importance", ascending=False)
     imp.to_csv(os.path.join(out_dir, "feature_importance.csv"), index=False)
+
+    # Report feed: save test predictions (window rows when te_starts given)
+    if preds_path and te_meta is not None:
+        if te_starts is not None and len(te_starts) > 0:
+            wpos = te_starts + SEQ_LEN
+        else:
+            wpos = np.arange(len(preds_c))
+        pd.DataFrame({
+            "TIME": te_meta["time"][wpos], "station": te_meta["station"][wpos],
+            "WHTH_pred_raw": preds[wpos], "WHTH_pred_corrected": preds_c[wpos],
+            "n_violations": np.asarray(viol)[wpos], "WHTH_actual": y_test[wpos],
+        }).to_csv(preds_path, index=False)
+        log._log(f"Test predictions saved: {preds_path}")
     return rmse, r2, per_station
 
 # =============================================================================
@@ -798,7 +820,7 @@ def build_pllama(n_feat, hf_token, device, log):
 
 def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
                 device, out_dir, hf_token, log, te_meta, epochs=50, batch_size=4,
-                tr_starts=None, va_starts=None, te_starts=None):
+                tr_starts=None, va_starts=None, te_starts=None, preds_path=None):
     try:
         pllama = build_pllama(X_train_s.shape[1], hf_token, device, log)
 
@@ -886,6 +908,13 @@ def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
         rmse=np.sqrt(mean_squared_error(acts2,preds2_c)); r2=r2_score(acts2,preds2_c)
         per_station = _per_station_metrics(te_meta["station"], acts2, preds2_c)
         log._log(f"LLAMA: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds2)} windows)")
+        if preds_path:
+            pd.DataFrame({
+                "TIME": te_meta["time"], "station": te_meta["station"],
+                "WHTH_pred_raw": preds2, "WHTH_pred_corrected": preds2_c,
+                "n_violations": viol, "WHTH_actual": acts2,
+            }).to_csv(preds_path, index=False)
+            log._log(f"Test predictions saved: {preds_path}")
         clear_memory()
         return rmse, r2, per_station
 
@@ -1197,16 +1226,19 @@ def main():
         rmse, r2, hist, ps = train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
                                        device, ckpt_dir, LOG, te_meta_win,
                                        epochs=args.epochs, batch_size=args.batch_size,
-                                       tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts)
+                                       tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts,
+                                       preds_path=os.path.join(args.output, "predictions_FastPatchTransformer.csv"))
         results["FastPatchTransformer"] = (rmse, r2)
         # M5: the training history is now recorded instead of discarded
         fpt_hist = {"train": [float(x) for x in hist["train"]],
-                    "val": [float(x) for x in hist["val"]]}
+                    "val": [float(x) for x in hist["val"]],
+                    "lr": [float(x) for x in hist.get("lr", [])]}
         for lab, v in ps.items(): per_station.setdefault(lab, {})["FastPatchTransformer"] = v
 
     if args.model in ("all", "gbr"):
         rmse, r2, ps = train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols,
-                                 ckpt_dir, LOG, te_meta_rows, te_starts=te_starts)
+                                 ckpt_dir, LOG, te_meta_rows, te_starts=te_starts,
+                                 preds_path=os.path.join(args.output, "predictions_GradientBoosting.csv"))
         results["GradientBoosting"] = (rmse, r2)
         for lab, v in ps.items(): per_station.setdefault(lab, {})["GradientBoosting"] = v
 
@@ -1214,7 +1246,8 @@ def main():
         rmse, r2, ps = train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
                                    device, ckpt_dir, args.hf_token, LOG, te_meta_win,
                                    epochs=args.epochs, batch_size=args.llama_batch_size,
-                                   tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts)
+                                   tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts,
+                                   preds_path=os.path.join(args.output, "predictions_Llama-3.1-8B+LoRA.csv"))
         if not np.isnan(rmse):
             results["Llama-3.1-8B+LoRA"] = (rmse, r2)
             for lab, v in ps.items(): per_station.setdefault(lab, {})["Llama-3.1-8B+LoRA"] = v
