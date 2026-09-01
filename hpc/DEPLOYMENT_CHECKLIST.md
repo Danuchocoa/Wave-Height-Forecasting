@@ -65,7 +65,7 @@ when present (fallback: the explicit package list inside `setup_conda.sh`).
 
 ## Step 8: Edit the SLURM Script
 Open `scripts/run_job.slurm` and replace:
-- `a_rahimi` with your account string (e.g., `a_uqjdoe1`)
+- `CHANGE_ME` with your account string (e.g., `a_uqjdoe1`)
 - Uncomment `--mail-type`/`--mail-user` to get failure notifications
 - The pipeline is **single-GPU** — keep `--gres=gpu:h100:1` (or swap the GPU
   type, still ×1: `gpu:l40s:1`, `gpu:a100:1`, `gpu:h100:1` with

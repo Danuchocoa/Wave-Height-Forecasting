@@ -36,7 +36,8 @@ set -euo pipefail
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=500G
 #SBATCH --time=4-00:00:00
-#SBATCH --account=a_rahimi
+# S2: replace with YOUR account string (find with: groups | tr ' ' '\n' | grep '^a_')
+#SBATCH --account=CHANGE_ME
 # O3: requeue on preemption (safe: checkpoints are atomic and resume-capable)
 #SBATCH --requeue
 # Failure notifications — uncomment and set your email:

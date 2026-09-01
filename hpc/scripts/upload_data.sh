@@ -54,8 +54,10 @@ fi
 # Step 3: Upload pipeline source
 echo ""
 echo "[3/4] Uploading pipeline source code..."
-rsync -avzP -e "ssh -i $SSH_KEY" \
+# O4: --delete removes remote files that no longer exist locally (no stale code)
+rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="run_pipeline.py" \
+    --include="moorings.py" \
     --include="*.py" \
     --exclude="*" \
     "../src/" \
@@ -64,7 +66,7 @@ rsync -avzP -e "ssh -i $SSH_KEY" \
 # Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml)
 echo ""
 echo "[4/4] Uploading job scripts..."
-rsync -avzP -e "ssh -i $SSH_KEY" \
+rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="run_job.slurm" \
     --include="env_check.py" \
     --include="smoke_test.py" \
