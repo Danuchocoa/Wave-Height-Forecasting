@@ -97,6 +97,9 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 
+from numpy.lib.stride_tricks import sliding_window_view
+from scipy.cluster.hierarchy import fclusterdata
+
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
@@ -131,6 +134,13 @@ def clear_memory():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+def _atomic_save(obj, path):
+    """Write to a temp file then atomically rename — a walltime kill mid-write
+    can never leave a corrupt checkpoint at `path`."""
+    tmp = f"{path}.tmp"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
@@ -141,73 +151,107 @@ FEATURE_BASE = ["WWSH","SWSH","WPPE","WWPP","SWPP","WPTH","WPMH","WPTE","DEPTH"]
 DIR_VARS     = ["WPDI", "WWPD", "SWPD"]
 LAGS         = [1, 2, 3, 6, 12, 24]
 
-# Station grouping (multi-station support): rounded coordinate keys
-STATION_LAT_PREC   = 3    # ~110 m grouping
-STATION_LON_PREC   = 3
-STATION_DEPTH_PREC = 0    # whole metres
-NO_COORD_STATION   = "no_coords"
+# Mooring identity (multi-station support): coordinate micro-variants (GPS
+# drift between deployments, ~0.001-0.007 deg) are clustered into physical
+# moorings with complete linkage. DEPTH is NOT part of identity — it is a
+# time-varying measurement and stays a feature (FEATURE_BASE).
+# t=0.01 deg (~1 km) gives a stable 7-mooring solution on the merged dataset.
+MOORING_TOL_DEG = 0.01
+MOORING_PREC    = 3
+NO_COORD_STATION = "no_coords"
+
+# Gap-aware imputation defaults (empty 2h bins between data, capped length)
+IMPUTE_MAX_GAP_BINS = 12   # 24 h
+WINDOW_MAX_STEP_H   = 3.0  # contiguity tolerance for 2h-cadence windows
 
 # =============================================================================
 # DATA LOADING
 # =============================================================================
 
-def station_key_of(lat, lon, depth):
-    """Rounded (LAT, LON, DEPTH) tuple; NaN coords -> NO_COORD_STATION sentinel."""
-    if pd.isna(lat) or pd.isna(lon):
-        return NO_COORD_STATION
-    d = round(float(depth), STATION_DEPTH_PREC) if pd.notna(depth) else float("nan")
-    return (round(float(lat), STATION_LAT_PREC), round(float(lon), STATION_LON_PREC), d)
+def assign_moorings(df, log):
+    """Cluster rounded (LAT, LON) coordinate pairs into physical moorings.
 
-def station_label(key):
-    """f"{lat:.3f}_{lon:.3f}_{depth:.0f}" or NO_COORD_STATION."""
-    if key == NO_COORD_STATION:
-        return NO_COORD_STATION
-    lat, lon, d = key
-    d_str = f"{d:.0f}" if not math.isnan(d) else "nan"
-    return f"{lat:.3f}_{lon:.3f}_{d_str}"
-
-def _add_station_key(df, log):
-    """Adds df['station_key'] (tuple) and df['station_label'] (str).
-
-    - If LATITUDE/LONGITUDE columns are missing, synthesizes 0.0 and logs a
-      warning (old single-station CSVs keep running as one station).
-    - Rows with NaN lat/lon are dropped and counted.
-    - NaN DEPTH is filled with the station median (by lat/lon pair), then the
-      global median, then 0.0.
+    Complete-linkage clustering at MOORING_TOL_DEG merges GPS micro-variants
+    (deployment drift) while keeping distinct moorings separate. DEPTH is NOT
+    part of identity — it is a time-varying measurement and stays a feature.
+    Adds df['station_key'] (int mooring id), df['station_label'] (str) and
+    logs the mooring table so the grouping is auditable.
+    Returns (df, mooring_map) where mooring_map maps rounded (lat, lon) to
+    (mooring_id, label) — used by the --station filter.
     """
-    for c in ("LATITUDE", "LONGITUDE"):
-        if c not in df.columns:
-            log._log(f"WARNING: '{c}' column missing — treating file as one station ({c}=0.0)")
-            df[c] = 0.0
-        else:
+    df = df.copy()
+    for c in ("LATITUDE", "LONGITUDE", "DEPTH"):
+        if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     if "DEPTH" not in df.columns:
         log._log("WARNING: 'DEPTH' column missing — using 0.0")
         df["DEPTH"] = 0.0
+
+    lat = df["LATITUDE"].round(MOORING_PREC)
+    lon = df["LONGITUDE"].round(MOORING_PREC)
+    coord_ok = lat.notna() & lon.notna()
+    df["station_key"] = NO_COORD_STATION
+    df["station_label"] = NO_COORD_STATION
+    mooring_map = {}
+
+    if coord_ok.any():
+        pts = df.loc[coord_ok, ["LATITUDE", "LONGITUDE"]].round(MOORING_PREC).drop_duplicates()
+        pts_arr = pts.to_numpy()
+        ids = fclusterdata(pts_arr, t=MOORING_TOL_DEG, criterion="distance")
+        centroids = {}
+        point_to_id = {}
+        for p, i in zip(pts_arr, ids):
+            i = int(i)
+            point_to_id[tuple(p)] = i
+            centroids.setdefault(i, []).append(p)
+        centroids = {i: np.mean(v, axis=0) for i, v in centroids.items()}
+
+        keys = [point_to_id.get((a, b), NO_COORD_STATION) if ok else NO_COORD_STATION
+                for a, b, ok in zip(lat, lon, coord_ok)]
+        df["station_key"] = keys
+        labels = {}
+        for i, (clat, clon) in centroids.items():
+            labels[i] = f"m{i:02d}_{clat:.3f}_{clon:.3f}"
+        df["station_label"] = [labels.get(k, NO_COORD_STATION) for k in keys]
+        mooring_map = {p: (i, labels[i]) for p, i in point_to_id.items()}
+
+        log._log(f"Moorings clustered at {MOORING_TOL_DEG} deg: {len(centroids)}")
+        for i in sorted(centroids):
+            m = df["station_key"] == i
+            n_whth = int(df.loc[m, "WHTH"].notna().sum()) if "WHTH" in df.columns else 0
+            log._log(f"  {labels[i]:28s} {int(m.sum()):,} rows, {n_whth:,} WHTH-valid")
     else:
-        df["DEPTH"] = pd.to_numeric(df["DEPTH"], errors="coerce")
+        log._log("WARNING: no valid coordinates — treating file as one station")
 
-    n_before = len(df)
-    df = df.dropna(subset=["LATITUDE", "LONGITUDE"])
-    if len(df) < n_before:
-        log._log(f"Dropped {n_before - len(df):,} rows with NaN coordinates")
+    return df, mooring_map
 
-    df["station_key"] = [station_key_of(*v)
-                         for v in df[["LATITUDE", "LONGITUDE", "DEPTH"]].itertuples(index=False, name=None)]
-    nan_mask = df["DEPTH"].isna()
-    if nan_mask.any():
-        med = df.groupby(["LATITUDE", "LONGITUDE"])["DEPTH"].transform("median")
-        df.loc[nan_mask, "DEPTH"] = med.loc[nan_mask]
-        still = df["DEPTH"].isna()
-        if still.any():
-            gmed = df["DEPTH"].median()
-            df.loc[still, "DEPTH"] = gmed if pd.notna(gmed) else 0.0
-        df["station_key"] = [station_key_of(*v)
-                             for v in df[["LATITUDE", "LONGITUDE", "DEPTH"]].itertuples(index=False, name=None)]
-    df["station_label"] = df["station_key"].map(station_label)
-    return df
+def _monthly_ref_stats(sub, g_mean, g_std):
+    """Station's own 2011-2014 monthly WHTH stats; fall back to all-years,
+    then global. Returns (monthly_mean, monthly_std) or (None, None)."""
+    ref = sub[sub.index.year.isin([2011, 2012, 2013, 2014])]["WHTH"].dropna()
+    if len(ref) == 0:
+        ref = sub["WHTH"].dropna()
+    by_month = ref.groupby(ref.index.month)
+    if len(by_month) >= 2:
+        return by_month.mean(), by_month.std().fillna(0.1)
+    if g_mean is not None:
+        return g_mean, g_std
+    return None, None
 
-def load_and_impute(data_path, log, station_filter=None):
+def _synthetic_row(ts, whth, lat, lon, depth, dir_med):
+    """All FEATURE_BASE/delta_H/direction columns so the row survives FE."""
+    wppe = 4.5 + whth * 0.4
+    wpth = 4.0 + whth * 0.3
+    return {"TIME": ts, "WHTH": whth, "WWSH": whth * 0.75, "SWSH": whth * 0.12,
+            "WPPE": wppe, "WPTH": wpth, "WPMH": whth * 1.4, "WPTE": wpth,
+            "WHTE": whth * 1.05, "WMSH": whth * 0.31,
+            "WWPP": wppe, "SWPP": wppe * 0.95,
+            "WPDI": dir_med[0], "WWPD": dir_med[1], "SWPD": dir_med[2],
+            "LATITUDE": lat, "LONGITUDE": lon, "DEPTH": depth,
+            "_is_imputed": True}
+
+def load_and_impute(data_path, log, station_filter=None, no_impute=False,
+                    impute_max_gap=IMPUTE_MAX_GAP_BINS, no_qc_filter=False):
     t0 = time.time()
     log._log(f"Loading: {data_path}")
     df = pd.read_csv(data_path, low_memory=False, na_values=[""])
@@ -215,100 +259,103 @@ def load_and_impute(data_path, log, station_filter=None):
     df = df.set_index("TIME").sort_index()
     log._log(f"Loaded: {len(df):,} records, {df.shape[1]} cols")
 
-    # Multi-station support: assign rounded coordinate keys
-    df = _add_station_key(df, log)
-    stations = df.groupby("station_key", sort=False)
-    log._log(f"Stations detected: {stations.ngroups}")
+    n_qc_dropped = 0
+    if "WHTH_quality_control" in df.columns and not no_qc_filter:
+        qc = pd.to_numeric(df["WHTH_quality_control"], errors="coerce")
+        bad = qc.isin([2, 3, 4])
+        if bad.any():
+            n_qc_dropped = int(bad.sum())
+            df = df[~bad]
+            log._log(f"QC filter: dropped {n_qc_dropped:,} rows with WHTH_quality_control in {{2,3,4}}")
 
-    # Optional single-station filter (reproduces the original single-station regime)
+    # Mooring identity (clustered coordinates; DEPTH stays a feature)
+    df, mooring_map = assign_moorings(df, log)
+    stations = df.groupby("station_key", sort=False)
+    log._log(f"Moorings detected: {stations.ngroups}")
+
+    # Optional single-mooring filter (reproduces the original single-station regime)
     if station_filter is not None:
         parts = [float(p) for p in station_filter.split()]
         if len(parts) not in (2, 3):
             log._log("FATAL: --station expects 'LAT LON [DEPTH]'")
             sys.exit(1)
-        target = station_key_of(parts[0], parts[1], parts[2] if len(parts) == 3 else float("nan"))
-        if target == NO_COORD_STATION:
-            df = df[df["station_key"] == NO_COORD_STATION]
-        else:
-            def _match(k):
-                if k == NO_COORD_STATION:
-                    return False
-                if k[:2] != target[:2]:
-                    return False
-                if (not math.isnan(target[2])) and (not math.isnan(k[2])) and k[2] != target[2]:
-                    return False
-                return True
-            df = df[df["station_key"].map(_match)]
-        if len(df) == 0:
-            log._log("FATAL: --station filter matched no rows. Available stations:")
-            for key, n in stations.size().head(10).items():
-                log._log(f"  {station_label(key):30s} {n:,} rows")
+        if len(parts) == 3:
+            log._log("NOTE: DEPTH in --station is ignored (mooring identity is coordinate-based)")
+        target = mooring_map.get((round(parts[0], MOORING_PREC), round(parts[1], MOORING_PREC)))
+        if target is None:
+            log._log("FATAL: --station point not near any mooring. Available moorings:")
+            for key, sub in stations:
+                if key != NO_COORD_STATION:
+                    log._log(f"  {sub['station_label'].iloc[0]:28s} {len(sub):,} rows")
             sys.exit(1)
-        log._log(f"Station filter applied: {station_label(target)} ({len(df):,} rows)")
+        df = df[df["station_key"] == target[0]]
+        if len(df) == 0:
+            log._log(f"FATAL: --station matched mooring {target[1]} but it has no rows")
+            sys.exit(1)
+        log._log(f"Mooring filter applied: {target[1]} ({len(df):,} rows)")
 
-    # Per-station, per-year imputation (was: global single-series imputation)
+    # Gap-aware imputation: fill SHORT empty 2h bins between data (sensor
+    # outages), never whole years. Long gaps (deployments) are left alone.
+    n_imputed = 0
     if "_is_imputed" not in df.columns:
         df["_is_imputed"] = False
-
-    # Global 2011-2014 monthly stats (fallback for stations with little reference data)
-    ref_global = df[df.index.year.isin([2011, 2012, 2013, 2014])]["WHTH"].dropna()
-    if len(ref_global) > 0:
-        g_monthly_mean = ref_global.groupby(ref_global.index.month).mean()
-        g_monthly_std  = ref_global.groupby(ref_global.index.month).std().fillna(0.1)
-    else:
-        g_monthly_mean, g_monthly_std = None, None
-
-    np.random.seed(42)
-    imputed_rows = []
-    n_imputed_stations = 0
-    for key, sub in df.groupby("station_key", sort=False):
-        missing = []
-        for yr in range(2007, 2026):
-            m = sub.index.year == yr
-            if m.sum() > 0 and sub.loc[m, "WHTH"].notna().sum() == 0:
-                missing.append(yr)
-        if not missing:
-            continue
-
-        # Station's own 2011-2014 monthly stats; fall back to global
-        ref_sub = sub[sub.index.year.isin([2011, 2012, 2013, 2014])]["WHTH"].dropna()
-        ref_by_month = ref_sub.groupby(ref_sub.index.month)
-        if len(ref_by_month) >= 2:
-            monthly_mean = ref_by_month.mean()
-            monthly_std  = ref_by_month.std().fillna(0.1)
-        elif g_monthly_mean is not None:
-            monthly_mean, monthly_std = g_monthly_mean, g_monthly_std
+    if not no_impute and "WHTH" in df.columns:
+        ref_global = df[df.index.year.isin([2011, 2012, 2013, 2014])]["WHTH"].dropna()
+        if len(ref_global) > 0:
+            g_monthly_mean = ref_global.groupby(ref_global.index.month).mean()
+            g_monthly_std  = ref_global.groupby(ref_global.index.month).std().fillna(0.1)
         else:
-            continue  # no reference data anywhere — skip this station
+            g_monthly_mean, g_monthly_std = None, None
 
-        lat = sub["LATITUDE"].median()
-        lon = sub["LONGITUDE"].median()
-        depth = sub["DEPTH"].median()
-        log._log(f"Imputing station {station_label(key)}: missing years {missing}")
-        for yr in missing:
-            tr = pd.date_range(f"{yr}-01-01", f"{yr}-12-31 22:00:00", freq="2h",
-                              tz="UTC" if df.index.tz else None)
-            for ts in tr:
-                m = ts.month
-                mu = monthly_mean.get(m, 1.0)
-                sig = monthly_std.get(m, 0.3)
-                whth = max(0.03, np.random.normal(mu, sig * 0.6))
-                imputed_rows.append({"TIME": ts, "WHTH": whth, "WWSH": whth * 0.75,
-                                     "SWSH": whth * 0.12, "WPPE": 4.5 + whth * 0.4,
-                                     "WPTH": 4.0 + whth * 0.3, "LATITUDE": lat,
-                                     "LONGITUDE": lon, "DEPTH": depth,
-                                     "_is_imputed": True})
-        n_imputed_stations += 1
+        np.random.seed(42)
+        imputed_rows = []
+        for key, sub in df.groupby("station_key", sort=False):
+            if key == NO_COORD_STATION or "WHTH" not in sub.columns:
+                continue
+            whth_2h = sub["WHTH"].resample("2h").mean()
+            na = whth_2h.isna().to_numpy()
+            if not na.any():
+                continue
+            edges = np.where(np.diff(np.concatenate(([0], na.view(np.int8), [0]))))[0]
+            runs = list(zip(edges[0::2], edges[1::2]))  # (start, end_excl) empty-bin runs
+            interior = [(rs, re_) for rs, re_ in runs
+                        if 0 < rs and re_ < len(whth_2h) and (re_ - rs) <= impute_max_gap]
+            if not interior:
+                continue
+            monthly_mean, monthly_std = _monthly_ref_stats(sub, g_monthly_mean, g_monthly_std)
+            if monthly_mean is None:
+                continue
+            lat = sub["LATITUDE"].median()
+            lon = sub["LONGITUDE"].median()
+            depth = sub["DEPTH"].median()
+            dir_med = tuple(float(sub[c].median()) if pd.notna(sub[c].median()) else 135.0
+                            for c in ("WPDI", "WWPD", "SWPD"))
+            label = sub["station_label"].iloc[0]
+            for rs, re_ in interior:
+                for ts in whth_2h.index[rs:re_]:
+                    mu = monthly_mean.get(ts.month, 1.0)
+                    sig = monthly_std.get(ts.month, 0.3)
+                    whth = max(0.03, np.random.normal(mu, sig * 0.6))
+                    row = _synthetic_row(ts, whth, lat, lon, depth, dir_med)
+                    row["station_key"] = key
+                    row["station_label"] = label
+                    imputed_rows.append(row)
+            log._log(f"Imputed {sum(re_-rs for rs, re_ in interior)} bins for {label}")
 
-    if imputed_rows:
-        df_imp = pd.DataFrame(imputed_rows).set_index("TIME")
-        for c in df.columns:
-            if c not in df_imp.columns: df_imp[c] = np.nan
-        df = pd.concat([df, df_imp[df.columns]]).sort_index()
-        log._log(f"Imputed {len(df_imp):,} records across {n_imputed_stations} station(s)")
+        if imputed_rows:
+            df_imp = pd.DataFrame(imputed_rows).set_index("TIME")
+            for c in df.columns:
+                if c not in df_imp.columns:
+                    df_imp[c] = np.nan
+            df = pd.concat([df, df_imp[df.columns]]).sort_index()
+            n_imputed = len(df_imp)
+            log._log(f"Imputed {n_imputed:,} short-gap rows (max gap {impute_max_gap} bins)")
+    else:
+        log._log("Imputation skipped" if no_impute else "No WHTH column — imputation skipped")
 
     log.step("Data loading", time.time() - t0)
-    return df
+    return df, {"n_imputed": n_imputed, "n_qc_dropped": n_qc_dropped,
+                "n_stations": int(df["station_key"].nunique())}
 
 # =============================================================================
 # FEATURE ENGINEERING
@@ -381,8 +428,8 @@ def engineer_features(df, log):
         feats, whth_2h = _engineer_station_block(sub, log)
         feats["LATITUDE"] = sub["LATITUDE"].median()
         feats["LONGITUDE"] = sub["LONGITUDE"].median()
-        feats["station_key"] = [key] * len(feats)   # tuple column: list, not scalar tuple
-        feats["station_label"] = station_label(key)
+        feats["station_key"] = [key] * len(feats)   # scalar-key column: list, not scalar
+        feats["station_label"] = sub["station_label"].iloc[0]
         feats = feats.dropna()
         feats_list.append(feats)
         whth_list.append(whth_2h.reindex(feats.index))
@@ -393,7 +440,7 @@ def engineer_features(df, log):
     blocks = []
     pos = 0
     for key, sub in feats_df.groupby("station_key", sort=False):
-        blocks.append((pos, pos + len(sub), station_label(key)))
+        blocks.append((pos, pos + len(sub), sub["station_label"].iloc[0]))
         pos += len(sub)
 
     feat_cols = [c for c in feats_df.columns if c not in ("WHTH_target", "station_key", "station_label")]
@@ -465,16 +512,29 @@ class SeqDataset(Dataset):
         return (torch.tensor(self.X[s:s+self.L], dtype=torch.float32),
                 torch.tensor(self.y[s+self.L+self.H-1], dtype=torch.float32))
 
-def valid_window_starts(blocks, a, b, L=SEQ_LEN, H=STEPS_AHEAD):
+def valid_window_starts(blocks, a, b, index, max_step_h=WINDOW_MAX_STEP_H,
+                        L=SEQ_LEN, H=STEPS_AHEAD):
     """All window start indices s with a <= s and s+L+H-1 <= b-1 (target row
     inside the split range) AND rows s..s+L+H-1 entirely inside one station
-    block. Windows never span station boundaries."""
+    block AND time-contiguous: every consecutive step inside the window must
+    be <= max_step_h (3 h for the 2h cadence). Windows never span station
+    boundaries and never bridge real time gaps."""
     starts = []
     for bs, be, _ in blocks:
         lo = max(a, bs)
         hi = min(b, be) - L - H + 1
-        if hi > lo:
-            starts.extend(range(lo, hi))
+        if hi <= lo:
+            continue
+        idx = index[bs:be]
+        if len(idx) < L:
+            continue
+        d = idx.to_series().diff().dt.total_seconds().to_numpy(dtype=float) / 3600.0
+        good = np.ones(len(idx), dtype=bool)
+        good[1:] = d[1:] <= max_step_h
+        win_ok = sliding_window_view(good, L).all(axis=1)  # win_ok[i] = rows i..i+L-1 contiguous
+        i_lo = max(lo - bs, 0)
+        i_hi = min(hi - bs, len(win_ok))
+        starts.extend((np.nonzero(win_ok[i_lo:i_hi])[0] + i_lo + bs).tolist())
     return np.array(starts, dtype=np.int64)
 
 def build_te_meta(feats_df, whth_ref, positions, whth_positions):
@@ -527,7 +587,22 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
     ckpt_path = os.path.join(out_dir, "fpt_epoch.pt")
     best_path = os.path.join(out_dir, "fpt_best.pt")
 
-    for ep in range(EP):
+    # Resume from the last epoch checkpoint if a previous run was time-limited
+    start_ep = 0
+    if os.path.exists(ckpt_path):
+        try:
+            ck = torch.load(ckpt_path, weights_only=True)
+            model.load_state_dict(ck["model"])
+            optim.load_state_dict(ck["optimizer"])
+            sched.load_state_dict(ck["scheduler"])
+            best_val = float(ck.get("best_val", float("inf")))
+            start_ep = int(ck.get("epoch", -1)) + 1
+            log._log(f"FPT RESUME from {ckpt_path}: epoch {start_ep}, best val {best_val:.6f}")
+        except Exception as e:
+            log._log(f"FPT resume failed ({str(e)[:200]}); training from scratch")
+            start_ep = 0
+
+    for ep in range(start_ep, EP):
         model.train(); tr_l = 0.0
         for x, y in t_ldr:
             x, y = x.to(device), y.to(device); optim.zero_grad()
@@ -541,19 +616,23 @@ def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_
         v_l /= len(v_ldr); hist["val"].append(v_l); sched.step(v_l)
 
         improved = v_l < best_val
-        if improved: best_val = v_l; pat = 0; torch.save(model.state_dict(), best_path)
+        if improved: best_val = v_l; pat = 0; _atomic_save(model.state_dict(), best_path)
         else: pat += 1
 
         ckpt = {"epoch": ep, "model": model.state_dict(), "optimizer": optim.state_dict(),
                 "scheduler": sched.state_dict(), "best_val": best_val}
-        torch.save(ckpt, ckpt_path)
+        _atomic_save(ckpt, ckpt_path)
 
         if (ep+1) % 10 == 0 or ep == 0:
             log._log(f"FPT Ep {ep+1:3d} Tr {tr_l:.6f} Val {v_l:.6f} RMSE {math.sqrt(v_l):.4f} {'*BEST*' if improved else ''}")
         if pat >= PAT: log._log(f"FPT early stop @{ep+1}"); break
         clear_memory()
 
-    model.load_state_dict(torch.load(best_path, weights_only=True)); model.eval()
+    try:
+        model.load_state_dict(torch.load(best_path, weights_only=True))
+    except Exception as e:
+        log._log(f"WARNING: could not load best checkpoint ({str(e)[:120]}); using final weights")
+    model.eval()
     preds, acts = [], []
     with torch.no_grad():
         for x, y in te_ldr: preds.extend(model(x.to(device)).cpu().numpy()); acts.extend(y.numpy())
@@ -593,6 +672,12 @@ def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_
     log._log(f"GBR model saved: {os.path.join(out_dir, 'gbr_model.pkl')}")
 
     preds = gbr.predict(X_test_s)
+    # GBR predicts per ROW — te_meta must be row-aligned with X_test_s
+    # (build_te_meta over np.arange(s90+BUFFER, N)), not window-based.
+    if te_meta is not None and len(te_meta["whth_current"]) != len(preds):
+        log._log(f"FATAL: train_gbr expects row-aligned te_meta "
+                 f"({len(preds)} test rows, got {len(te_meta['whth_current'])} meta entries)")
+        sys.exit(1)
     # Physics correction per row (GBR predicts per row, not per window)
     preds_c = []; n_viol = 0
     for i, p in enumerate(preds):
@@ -743,7 +828,7 @@ def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
             improved=v2_l<best_v2
             if improved:
                 best_v2=v2_l; pat2=0
-                torch.save({"epoch": ep, "model": _trainable_sd(pllama), "best_val": best_v2}, best_path)
+                _atomic_save({"epoch": ep, "model": _trainable_sd(pllama), "best_val": best_v2}, best_path)
             else: pat2+=1
             log._log(f"LLAMA Ep {ep+1:3d} Tr {tr2:.6f} Val {v2_l:.6f} RMSE {math.sqrt(v2_l):.4f} {'*BEST*' if improved else ''}")
             if (ep+1)>=MIN_LLM and pat2>=PAT_LLM:
@@ -809,7 +894,10 @@ def run_predict(args, LOG, ckpt_dir, device):
             LOG._log(f"FATAL: missing artifact {p} (run train mode first)")
             sys.exit(1)
 
-    df = load_and_impute(args.input, LOG, station_filter=args.station)
+    df, load_stats = load_and_impute(args.input, LOG, station_filter=args.station,
+                                     no_impute=args.no_impute,
+                                     impute_max_gap=args.impute_max_gap,
+                                     no_qc_filter=args.no_qc_filter)
     feats_df, feat_cols_live, whth_ref, blocks = engineer_features(df, LOG)
 
     with open(cols_path) as f:
@@ -834,7 +922,7 @@ def run_predict(args, LOG, ckpt_dir, device):
     X_s = scaler.transform(X_all)
     y_placeholder = feats_df["WHTH_target"].values.astype(np.float32)
 
-    starts = valid_window_starts(blocks, 0, len(X_all))
+    starts = valid_window_starts(blocks, 0, len(X_all), feats_df.index)
     if len(starts) == 0:
         LOG._log("FATAL: no valid prediction windows (data too short?)")
         sys.exit(1)
@@ -906,7 +994,13 @@ def main():
     parser.add_argument("--model", default="all", choices=["all","fpt","gbr","llama"],
                         help="train: all|fpt|gbr|llama; predict: fpt|gbr|llama (no 'all')")
     parser.add_argument("--station", default=None,
-                        help="optional single-station filter: 'LAT LON [DEPTH]' (e.g. '-19.3 147.62 28')")
+                        help="optional single-mooring filter: 'LAT LON [DEPTH]' (e.g. '-19.3 147.62 28'; DEPTH is ignored)")
+    parser.add_argument("--no-impute", action="store_true",
+                        help="disable short-gap imputation entirely")
+    parser.add_argument("--impute-max-gap", type=int, default=IMPUTE_MAX_GAP_BINS,
+                        help=f"max empty 2h-bin gap to impute (default {IMPUTE_MAX_GAP_BINS} = 24 h)")
+    parser.add_argument("--no-qc-filter", action="store_true",
+                        help="keep rows with WHTH_quality_control in {2,3,4} (default: drop them)")
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--llama_batch_size", type=int, default=4)
@@ -929,7 +1023,10 @@ def main():
         return
 
     # 1. Load & impute
-    df = load_and_impute(args.input, LOG, station_filter=args.station)
+    df, load_stats = load_and_impute(args.input, LOG, station_filter=args.station,
+                                     no_impute=args.no_impute,
+                                     impute_max_gap=args.impute_max_gap,
+                                     no_qc_filter=args.no_qc_filter)
 
     # 2. Feature engineering
     feats_df, feat_cols, whth_ref, blocks = engineer_features(df, LOG)
@@ -955,16 +1052,26 @@ def main():
         json.dump(feat_cols, f, indent=2)
     LOG._log(f"Artifacts saved: scaler.pkl, feature_cols.json -> {ckpt_dir}")
 
-    # Station-aware window starts (local to each split slice)
-    tr_starts = valid_window_starts(blocks, 0, s80)
-    va_starts = valid_window_starts(blocks, s80+BUFFER, s90) - (s80+BUFFER)
-    te_starts_g = valid_window_starts(blocks, s90+BUFFER, N)
+    # Station-aware, time-contiguous window starts (local to each split slice)
+    tr_starts = valid_window_starts(blocks, 0, s80, feats_df.index)
+    va_starts = valid_window_starts(blocks, s80+BUFFER, s90, feats_df.index) - (s80+BUFFER)
+    te_starts_g = valid_window_starts(blocks, s90+BUFFER, N, feats_df.index)
     te_starts = te_starts_g - (s90+BUFFER)
     if len(tr_starts) == 0 or len(va_starts) == 0 or len(te_starts) == 0:
         LOG._log(f"FATAL: no valid windows in a split (train={len(tr_starts)} "
                  f"val={len(va_starts)} test={len(te_starts)}) — data too short?")
         sys.exit(1)
     LOG._log(f"Windows: train={len(tr_starts):,} val={len(va_starts):,} test={len(te_starts):,}")
+
+    # Contiguity verification (regression check for the window semantics)
+    all_starts_g = np.concatenate([tr_starts,
+                                   va_starts + (s80+BUFFER),
+                                   te_starts_g])
+    d_hours = feats_df.index.to_series().diff().dt.total_seconds().to_numpy(dtype=float) / 3600.0
+    w_steps = np.concatenate([d_hours[s+1:s+SEQ_LEN] for s in all_starts_g]) if len(all_starts_g) else np.array([])
+    if len(w_steps):
+        LOG._log(f"Window contiguity check: {len(w_steps):,} steps, max gap {np.nanmax(w_steps):.1f} h "
+                 f"(limit {WINDOW_MAX_STEP_H} h) — {'OK' if np.nanmax(w_steps) <= WINDOW_MAX_STEP_H else 'VIOLATED'}")
 
     # Physics/eval metadata (windows for FPT/Llama, rows for GBR)
     te_meta_win  = build_te_meta(feats_df, whth_ref, te_starts_g + SEQ_LEN - 1, te_starts_g + SEQ_LEN)
@@ -1023,6 +1130,11 @@ def main():
         "n_train": int(len(X_train_s)), "n_val": int(len(X_val_s)), "n_test": int(len(X_test_s)),
         "windows_train": int(len(tr_starts)), "windows_val": int(len(va_starts)),
         "windows_test": int(len(te_starts)),
+        "n_imputed": int(load_stats["n_imputed"]),
+        "imputed_fraction": round(load_stats["n_imputed"] / max(1, load_stats["n_imputed"] + int(len(df))), 4),
+        "n_qc_dropped": int(load_stats["n_qc_dropped"]),
+        "moorings_in_data": int(load_stats["n_stations"]),
+        "impute_max_gap_bins": int(args.impute_max_gap),
     }
     with open(os.path.join(args.output, "results.json"), "w") as f:
         json.dump(out_results, f, indent=2)

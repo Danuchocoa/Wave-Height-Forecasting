@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.cluster.hierarchy import fclusterdata
 
 ROOT = Path(__file__).resolve().parent          # scripts/
 REPO = ROOT.parent                               # repo root
@@ -36,25 +37,41 @@ REQUIRED_COLS = ["TIME", "WHTH", "WHTE", "WMSH", "WWSH", "SWSH", "WPPE", "WWPP",
                  "SWPP", "WPTH", "WPMH", "WPTE", "WPDI", "WWPD", "SWPD", "DEPTH",
                  "LATITUDE", "LONGITUDE"]
 
-# Same rounding semantics as hpc/src/run_pipeline.py (kept local on purpose —
-# the adapter must stay dependency-free from the hpc/ tree)
-LAT_PREC, LON_PREC, DEPTH_PREC = 3, 3, 0
+# Same mooring-clustering semantics as hpc/src/run_pipeline.py::assign_moorings
+# (kept local on purpose — the adapter must stay dependency-free from the hpc/
+# tree; must stay in sync, see M2 in hpc/PIPELINE_AUDIT.md)
+MOORING_TOL_DEG = 0.01
+MOORING_PREC = 3
 NO_COORD = "no_coords"
 
 
-def station_key_of(lat, lon, depth):
-    if pd.isna(lat) or pd.isna(lon):
-        return NO_COORD
-    d = round(float(depth), DEPTH_PREC) if pd.notna(depth) else float("nan")
-    return (round(float(lat), LAT_PREC), round(float(lon), LON_PREC), d)
-
-
-def station_label(key):
-    if key == NO_COORD:
-        return NO_COORD
-    lat, lon, d = key
-    d_str = f"{d:.0f}" if not np.isnan(d) else "nan"
-    return f"{lat:.3f}_{lon:.3f}_{d_str}"
+def assign_moorings(df):
+    """Cluster rounded (LAT, LON) pairs into moorings (complete linkage,
+    MOORING_TOL_DEG). Returns (mooring ids per row, mooring_map, labels)."""
+    df = df.copy()
+    lat = df["LATITUDE"].round(MOORING_PREC)
+    lon = df["LONGITUDE"].round(MOORING_PREC)
+    coord_ok = lat.notna() & lon.notna()
+    keys = [NO_COORD] * len(df)
+    mooring_map = {}
+    labels = {}
+    if coord_ok.any():
+        pts = df.loc[coord_ok, ["LATITUDE", "LONGITUDE"]].round(MOORING_PREC).drop_duplicates()
+        pts_arr = pts.to_numpy()
+        ids = fclusterdata(pts_arr, t=MOORING_TOL_DEG, criterion="distance")
+        point_to_id = {}
+        centroids = {}
+        for p, i in zip(pts_arr, ids):
+            i = int(i)
+            point_to_id[tuple(p)] = i
+            centroids.setdefault(i, []).append(p)
+        centroids = {i: np.mean(v, axis=0) for i, v in centroids.items()}
+        keys = [point_to_id.get((a, b), NO_COORD) if ok else NO_COORD
+                for a, b, ok in zip(lat, lon, coord_ok)]
+        for i, (clat, clon) in centroids.items():
+            labels[i] = f"m{i:02d}_{clat:.3f}_{clon:.3f}"
+        mooring_map = {p: (i, labels[i]) for p, i in point_to_id.items()}
+    return keys, mooring_map, labels
 
 
 def run_merge():
@@ -117,9 +134,9 @@ def main():
     n_before = len(df)
     df = df.dropna(subset=["LATITUDE", "LONGITUDE"])
     n_dropped = n_before - len(df)
-    df["station_key"] = [station_key_of(*v)
-                         for v in df[["LATITUDE", "LONGITUDE", "DEPTH"]].itertuples(index=False, name=None)]
-    stations = df.groupby("station_key", sort=False)
+    keys, mooring_map, labels = assign_moorings(df)
+    df["_mooring"] = keys
+    stations = df.groupby("_mooring", sort=False)
 
     # ----------------------------------------------------------- station filter
     if args.station is not None:
@@ -127,45 +144,40 @@ def main():
         if len(parts) not in (2, 3):
             print("ERROR: --station expects 'LAT LON [DEPTH]'")
             sys.exit(1)
-        target = station_key_of(parts[0], parts[1], parts[2] if len(parts) == 3 else float("nan"))
-        if target == NO_COORD:
-            df = df[df["station_key"] == NO_COORD]
-        else:
-            def _match(k):
-                if k == NO_COORD:
-                    return False
-                if k[:2] != target[:2]:
-                    return False
-                if (not np.isnan(target[2])) and (not np.isnan(k[2])) and k[2] != target[2]:
-                    return False
-                return True
-            df = df[df["station_key"].map(_match)]
-        if len(df) == 0:
-            print("ERROR: --station filter matched no rows. Available stations:")
-            for key, n in stations.size().head(10).items():
-                print(f"  {station_label(key):30s} {n:,} rows")
+        if len(parts) == 3:
+            print("NOTE: DEPTH in --station is ignored (mooring identity is coordinate-based)")
+        target = mooring_map.get((round(parts[0], MOORING_PREC), round(parts[1], MOORING_PREC)))
+        if target is None:
+            print("ERROR: --station point not near any mooring. Available moorings:")
+            for key, lab in sorted(labels.items()):
+                n = int((keys.count(key)) if hasattr(keys, "count") else sum(1 for k in keys if k == key))
+                print(f"  {lab:28s} {n:,} rows")
             sys.exit(1)
-        print(f"Station filter applied: {station_label(target)} ({len(df):,} rows)")
+        df = df[df["_mooring"] == target[0]]
+        if len(df) == 0:
+            print(f"ERROR: --station matched mooring {target[1]} but it has no rows")
+            sys.exit(1)
+        print(f"Mooring filter applied: {target[1]} ({len(df):,} rows)")
 
     # ------------------------------------------------------------------ export
     out_path = Path(args.output) / "cleaned_data_merged.csv"
-    df = df.sort_values("TIME").drop(columns=["station_key"])
+    df = df.sort_values("TIME").drop(columns=["_mooring"])
     df.to_csv(out_path, index=False)
 
     print("=" * 70)
     print("HPC EXPORT COMPLETE")
     print("=" * 70)
     print(f"Rows:        {len(df):,}")
-    print(f"Stations:    {stations.ngroups}")
+    print(f"Moorings:    {stations.ngroups}")
     if n_dropped:
         print(f"Dropped:     {n_dropped:,} rows with NaN coordinates")
     if df["TIME"].notna().any():
         print(f"Time range:  {df['TIME'].min()} -> {df['TIME'].max()}")
     print(f"Output:      {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
     print()
-    print("Per-station row counts:")
+    print("Per-mooring row counts:")
     for key, n in stations.size().head(10).items():
-        print(f"  {station_label(key):30s} {n:,} rows")
+        print(f"  {labels.get(key, NO_COORD):28s} {n:,} rows")
     if stations.ngroups > 10:
         print(f"  ... and {stations.ngroups - 10} more")
     print()
