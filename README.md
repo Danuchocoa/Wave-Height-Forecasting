@@ -151,6 +151,14 @@ zero WHTH records and contribute nothing). DEPTH is a feature, not identity.
 
 ## HPC Quickstart (Bunya)
 
+> **The final research-paper run happens on Bunya, not locally.** The slurm
+> job is self-contained: it builds the environment, runs all pre-flight
+> checks, trains on the whole dataset with all models, and generates the full
+> report on the cluster. Operators (or an AI agent with HPC access) should
+> follow **[docs/AI_AGENT_HPC_RUNBOOK.md](docs/AI_AGENT_HPC_RUNBOOK.md)** —
+> it covers variables, deploy, monitoring, and exporting everything for the
+> paper.
+
 See [hpc/HPC_GUIDE.md](hpc/HPC_GUIDE.md), [hpc/DEPLOYMENT_CHECKLIST.md](hpc/DEPLOYMENT_CHECKLIST.md),
 and [hpc/PIPELINE_STEPS.md](hpc/PIPELINE_STEPS.md) (step-by-step reference:
 data loading → feature engineering → physics correction → models → main).

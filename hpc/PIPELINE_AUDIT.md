@@ -2,7 +2,7 @@
 
 > **Version 2.3** — all Low findings (N9, S2, P3, M5, D5, D6, O4, O5) are now
 > FIXED too; details in **§9c**. Feature count is 35 (added
-> `n_samples_in_bin`). Every finding in the issue register (§8/§9) is now
+> `n_samples_in_bin`). Every finding in the issue register (§9/§9) is now
 > closed except the two operational validations (first Bunya Apptainer build,
 > first GitHub CI run).
 
@@ -657,7 +657,7 @@ maintainability, design, DevOps. Full detail in git history of this file (v1).*
 | R1 | High | smoke/extended tests inline stale single-station FE logic; never call the real functions — false confidence. | ✅ FIXED v2.1 — both rewritten around `load_and_impute`/`engineer_features`/`valid_window_starts` (§8b). | 1 week |
 | R2 | High | Non-atomic checkpoint writes; unguarded `torch.load` can kill the job. | ✅ FIXED v2.1 — `_atomic_save` (tmp+`os.replace()`); guarded loads with from-scratch fallback (§8b). | 1–2 d |
 | R3 | High | FPT has no resume; 4-day walltime, no `--requeue`. | ✅ FIXED v2.1 — resume from `fpt_epoch.pt` like Llama (§8b). | 1–2 d |
-| R4 | Med | slurm lacks `set -euo pipefail`; in-job `pip install` drifts versions; failures masked by `tail -1`. | `set -euo pipefail`; delete pip step; assert torch import. | ✅ FIXED v2.2 — `set -euo pipefail`, pip step removed, import-assert (§9b). | Quick |
+| R4 | Med | slurm lacks `set -euo pipefail`; in-job `pip install` drifts versions; failures masked by `tail -1`. | `set -euo pipefail`; delete pip step; assert torch import. | ✅ FIXED v2.2 — `set -euo pipefail`, pip step removed, import-assert (§9b). **v2.4 amendment:** the final job reinstates a pinned, idempotent pip install of the 4 small reporting extras only (pyyaml/psutil/networkx/Pillow); the scientific stack always comes from `environment.yml`. | Quick |
 | R5 | Med | Torch not seeded; results.json lacks seeds/epochs/batch/date-ranges. | Seed; extend `config`. | ✅ FIXED v2.2 — seeds + full config capture incl. dates (§9b). | Quick |
 | R6 | Med | GBR CV uses default KFold on time-ordered data (future→past leakage). | `TimeSeriesSplit`. | ✅ FIXED v2.2 — `TimeSeriesSplit` (§9b). | Quick |
 

@@ -1,5 +1,13 @@
 # Deployment Checklist — IMOS Wave Forecasting on Bunya HPC
 
+> **The FINAL job (`scripts/run_job.slurm`) is self-contained:** it builds the
+> conda environment if missing, installs the reporting extras, runs the full
+> pre-flight ladder (env_check → smoke_test → extended_test), trains on the
+> WHOLE dataset with ALL models (`--model all --epochs 80`), runs GBR predict
+> mode, and generates the complete research report on the cluster.
+> For the full operator guide (variables, monitoring, export, troubleshooting)
+> see [docs/AI_AGENT_HPC_RUNBOOK.md](../docs/AI_AGENT_HPC_RUNBOOK.md).
+
 ## Step 1: Get Your Account String
 ```bash
 ssh USERNAME@bunya.rcc.uq.edu.au
