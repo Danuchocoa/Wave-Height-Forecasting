@@ -63,9 +63,9 @@ rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     "../src/" \
     "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/src/"
 
-# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml)
+# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml, profiler)
 echo ""
-echo "[4/4] Uploading job scripts..."
+echo "[4/5] Uploading job scripts..."
 rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="run_job.slurm" \
     --include="env_check.py" \
@@ -73,6 +73,7 @@ rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="extended_test.py" \
     --include="Pipeline_libraries_test.py" \
     --include="setup_conda.sh" \
+    --include="profile_bg.py" \
     --exclude="*" \
     "../scripts/" \
     "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
@@ -83,6 +84,33 @@ if [ -f "../environment.yml" ]; then
         "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
 else
     echo "      WARNING: ../environment.yml not found!"
+fi
+
+# Step 5: Upload the reporting system (hpc/reporting, config, requirements)
+echo ""
+echo "[5/5] Uploading reporting system..."
+ssh -i "$SSH_KEY" "${BUNYA_USER}@${BUNYA_HOST}" \
+    "mkdir -p $REMOTE_SCRATCH/hpc/reporting $REMOTE_SCRATCH/config"
+
+rsync -avzP --delete -e "ssh -i $SSH_KEY" \
+    "../reporting/" \
+    "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/hpc/reporting/"
+
+rsync -avzP -e "ssh -i $SSH_KEY" \
+    "../__init__.py" \
+    "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/hpc/"
+
+for f in "../../config/report_config.yaml" "../../config/report_config_hpc.yaml"; do
+    if [ -f "$f" ]; then
+        rsync -avzP -e "ssh -i $SSH_KEY" \
+            "$f" \
+            "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/config/"
+    fi
+done
+if [ -f "../../requirements-report.txt" ]; then
+    rsync -avzP -e "ssh -i $SSH_KEY" \
+        "../../requirements-report.txt" \
+        "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
 fi
 
 echo ""

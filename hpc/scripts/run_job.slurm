@@ -1,152 +1,151 @@
 #!/bin/bash --login
 # =============================================================================
-# run_job.slurm — Submit WHTH prediction pipeline on Bunya HPC
+# run_job.slurm — FINAL RUN for the research paper on Bunya HPC
 #
-# Submit with: sbatch scripts/run_job.slurm
-# Monitor with: squeue --me
-# Cancel with:  scancel JOBID
+# This job is self-contained on a fresh account:
+#   1. builds the conda env (deepseek_env) from environment.yml if missing
+#   2. installs the small reporting extras (pyyaml/psutil/networkx/Pillow)
+#   3. runs the full pre-flight ladder (env_check -> smoke_test -> extended_test)
+#   4. trains on the WHOLE dataset, ALL models (Persistence/FPT/GBR/Llama QLoRA)
+#   5. runs predict mode (GBR) for the paper's forecast exports
+#   6. generates the complete research report (PNG 300 DPI + LaTeX sources)
 #
-# Sources (all from Bunya-User-Guide.md):
-#   - Partition gpu_cuda: H100 PCIE (3×80GB), L40s (3×48GB)
-#   - QoS gpu: 1 week walltime, 256 CPUs, 2T mem, 4 GPUs max
-#   - --account=a_... (find yours with: groups)
-#   - --constraint=epyc3 for maximum CPU compatibility
-#   - Jobs MUST run from /scratch/user/$USER
-#
-# GPU NOTES (P2: the pipeline is SINGLE-GPU — device_map={"":0}, one process.
-# Request exactly 1 GPU; the node-local GPU counts below are cluster facts):
-#   - H100 PCIE nodes have 3 × 80GB; the job uses 1 → --gres=gpu:h100:1
-#   - L40s: 3 × 48GB per node → --gres=gpu:l40s:1
-#   - A100: 3 or 2 × 80GB → --gres=gpu:a100:1
-#   - H100 SXM5: requires QoS=sxm (approved users only) → --gres=gpu:h100:1
+# Submit with:  sbatch scripts/run_job.slurm
+# Monitor with: squeue --me ; tail -f logs/slurm-JOBID.out
 # =============================================================================
 
-# R4: fail fast on any setup error instead of running under the wrong Python
+# Fail fast on ANY setup/check error — never train in a broken environment.
 set -euo pipefail
 
-# === SLURM DIRECTIVES ===
-#SBATCH --job-name=whth_predict
+# === SLURM DIRECTIVES ========================================================
+#SBATCH --job-name=imos_final
 #SBATCH --output=/scratch/user/%u/imos_wave/logs/slurm-%j.out
 #SBATCH --error=/scratch/user/%u/imos_wave/logs/slurm-%j.err
 #SBATCH --partition=gpu_cuda
 #SBATCH --qos=gpu
-#SBATCH --gres=gpu:h100:1
+#SBATCH --gres=gpu:h100:1          # the pipeline is single-GPU by design
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=500G
-#SBATCH --time=4-00:00:00
-# S2: replace with YOUR account string (find with: groups | tr ' ' '\n' | grep '^a_')
-#SBATCH --account=CHANGE_ME
-# O3: requeue on preemption (safe: checkpoints are atomic and resume-capable)
-#SBATCH --requeue
-# Failure notifications — uncomment and set your email:
+#SBATCH --time=7-00:00:00          # full Llama run + checks + report
+#SBATCH --account=mohamadrezachalakqazani   # <<< verify: groups | tr ' ' '\n' | grep '^a_'
+#SBATCH --requeue                  # safe: atomic checkpoints + resume support
 #SBATCH --mail-type=END,FAIL
-#SBATCH --mail-user=your.email@uq.edu.au
+#SBATCH --mail-user=meloukaa.aadem@gmail.com
 
-# === JOB SETUP ===
-echo "============================================"
-echo "IMOS WHTH Prediction Pipeline"
-echo "============================================"
-echo "Job ID:      $SLURM_JOB_ID"
-echo "Node:        $(hostname)"
-echo "Partition:   $SLURM_JOB_PARTITION"
-echo "GPUs:        $SLURM_GPUS_ON_NODE"
-echo "Start:       $(date)"
-echo "============================================"
+# === JOB SETUP ===============================================================
+SCRATCH_IMOS="/scratch/user/${USER}/imos_wave"
+export SCRATCH_IMOS
+mkdir -p "$SCRATCH_IMOS/logs" "$SCRATCH_IMOS/outputs" "$SCRATCH_IMOS/checkpoints" "$SCRATCH_IMOS/reports"
+cd "$SCRATCH_IMOS"
 
-# Create log directory
-mkdir -p "/scratch/user/${USER}/imos_wave/logs"
-mkdir -p "/scratch/user/${USER}/imos_wave/outputs"
-mkdir -p "/scratch/user/${USER}/imos_wave/checkpoints"
+echo "============================================"
+echo "IMOS FINAL RUN — full dataset, all models"
+echo "============================================"
+echo "Job ID: $SLURM_JOB_ID | Node: $(hostname) | $(date)"
 
-# === LOAD CONDA ENVIRONMENT ===
+# === [1/6] ENVIRONMENT BOOTSTRAP ============================================
 echo ""
-echo "[1/4] Loading conda environment..."
-# Per HPC_GUIDE: NEVER conda init / no conda in .bashrc — load miniforge explicitly
+echo "[1/6] Environment bootstrap..."
+# NEVER conda init / no conda in .bashrc (HPC_GUIDE) — load miniforge explicitly
 module load miniforge/26.1.0-0
 source "$ROOTMINIFORGE/etc/profile.d/conda.sh"
 source ~/.bashrc
+
+if ! conda env list | grep -q "deepseek_env"; then
+    echo "      deepseek_env not found — building it from environment.yml (5-10 min)..."
+    bash scripts/setup_conda.sh
+fi
 conda activate deepseek_env
 
-# R4: the environment is built once by setup_conda.sh from hpc/environment.yml —
-# NO in-job pip install (silent version drift). Assert the stack is importable
-# and fail fast (set -e) if the activation picked up the wrong Python.
-python -c "import torch, numpy, pandas, sklearn; print('      env imports: OK')"
+# Reporting extras only (tiny, pinned, idempotent). The scientific stack
+# (PyTorch CUDA 12.4 + HF ecosystem) ALWAYS comes from environment.yml above —
+# pip must not touch it.
+pip install --quiet "pyyaml>=6.0" "psutil>=5.9" "networkx>=3.0" "Pillow>=9.0"
 
-echo "      Python: $(which python)"
-echo "      Python version: $(python --version)"
-echo "      Pandas: $(python -c 'import pandas; print(pandas.__version__)')"
+# Assert the full stack is importable before doing anything else
+python -c "import torch, numpy, pandas, sklearn, statsmodels, yaml, psutil, networkx, PIL; print('      env imports: OK')"
+echo "      Python: $(python --version)"
 echo "      PyTorch: $(python -c 'import torch; print(torch.__version__)')"
-echo "      CUDA: $(python -c 'import torch; print(torch.cuda.is_available())')"
-python -c 'import torch; print(f"      GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")' 2>/dev/null || true
+python -c 'import torch; print(f"      GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")'
 
-# === SET ENVIRONMENT VARIABLES ===
+# === [2/6] ENVIRONMENT VARIABLES ============================================
+echo ""
+echo "[2/6] Environment variables..."
 export CUDA_LAUNCH_BLOCKING=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export HF_HOME="/scratch/user/${USER}/imos_wave/.cache/huggingface"
-export TMPDIR="/scratch/user/${USER}/imos_wave/tmp"
+export HF_HOME="$SCRATCH_IMOS/.cache/huggingface"
+export TMPDIR="$SCRATCH_IMOS/tmp"
 mkdir -p "$HF_HOME" "$TMPDIR"
+# Token hardcoded per owner request (see docs/AI_AGENT_HPC_RUNBOOK.md §0).
+export HF_TOKEN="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"
 
-# HF token: NEVER on a command line (visible via ps/sacct). Set the HF_TOKEN
-# env var before sbatch; run_pipeline.py reads it from the environment.
-# Note: an env var set with `export` is visible to processes in the job, not
-# to other users — the command line of srun IS visible to anyone on the node.
-if [ -n "${HF_TOKEN:-}" ]; then
-    echo "      Verifying HF token..."
-    python -c "
+echo "      Verifying HF token..."
+python -c "
 from huggingface_hub import HfApi
-api = HfApi()
 try:
-    api.whoami(token='$HF_TOKEN')
+    HfApi().whoami(token='$HF_TOKEN')
     print('      HF token: [OK]')
 except Exception as e:
-    print(f'      HF token: [FAIL] {e}')
-    print('      Llama-3.1-8B will be SKIPPED')
-" 2>&1
-else
-    echo "      HF_TOKEN not set — Llama-3.1-8B will be SKIPPED"
-fi
+    print(f'      HF token: [FAIL] {e} — Llama will be SKIPPED by the pipeline')
+" 2>&1 || true
 
-# === RUN PIPELINE ===
+# === [3/6] PRE-FLIGHT CHECKS =================================================
 echo ""
-echo "[2/4] Running WHTH prediction pipeline..."
-cd "/scratch/user/${USER}/imos_wave"
+echo "[3/6] Pre-flight checks (any failure stops the job)..."
+python scripts/env_check.py
+python scripts/smoke_test.py
+python scripts/extended_test.py
+echo "      All pre-flight checks PASSED."
+
+# === [4/6] FINAL TRAINING RUN — FULL DATASET, ALL MODELS =====================
+echo ""
+echo "[4/6] FINAL TRAINING — whole dataset, all models..."
+# Background resource sampler for the report's HPC section
+nohup python scripts/profile_bg.py --out "$SCRATCH_IMOS/outputs/profiler.jsonl" \
+    --interval 2 > /dev/null 2>&1 &
+PROFILER_PID=$!
 
 srun python src/run_pipeline.py \
-    --input "/scratch/user/${USER}/imos_wave/cleaned_data_merged.csv" \
-    --output "/scratch/user/${USER}/imos_wave/outputs" \
-    --checkpoint_dir "/scratch/user/${USER}/imos_wave/checkpoints" \
+    --input "$SCRATCH_IMOS/cleaned_data_merged.csv" \
+    --output "$SCRATCH_IMOS/outputs" \
+    --checkpoint_dir "$SCRATCH_IMOS/checkpoints" \
     --model all \
     --epochs 80 \
     --batch_size 128 \
     --llama_batch_size 4
 
-# Predict-only job (after training completes) — swap the srun above for this:
-# srun python src/run_pipeline.py \
-#     --mode predict \
-#     --input "/scratch/user/${USER}/imos_wave/cleaned_data_merged.csv" \
-#     --output "/scratch/user/${USER}/imos_wave/outputs" \
-#     --checkpoint_dir "/scratch/user/${USER}/imos_wave/checkpoints" \
-#     --model gbr
+TRAIN_EXIT=$?
+kill "$PROFILER_PID" 2>/dev/null || true
+echo "      Training exit code: $TRAIN_EXIT"
 
-# Single-station regime (reproduces the original single-station pipeline):
-# add:  --station "-19.3 147.62 28"
-
-PIPELINE_EXIT=$?
-
-# === FINAL REPORT ===
+# === [5/6] PREDICT MODE (GBR forecasts for the paper) ========================
 echo ""
-echo "[3/4] Pipeline exit code: $PIPELINE_EXIT"
-echo "[4/4] Job finished: $(date)"
+echo "[5/6] Predict mode (GBR)..."
+srun python src/run_pipeline.py \
+    --mode predict \
+    --model gbr \
+    --input "$SCRATCH_IMOS/cleaned_data_merged.csv" \
+    --output "$SCRATCH_IMOS/outputs" \
+    --checkpoint_dir "$SCRATCH_IMOS/checkpoints"
+PREDICT_EXIT=$?
+echo "      Predict exit code: $PREDICT_EXIT"
 
-# List outputs
+# === [6/6] REPORT GENERATION =================================================
 echo ""
+echo "[6/6] Generating the research report (PNG 300 DPI + LaTeX sources)..."
+python -m hpc.reporting.generate_report --config config/report_config_hpc.yaml
+REPORT_EXIT=$?
+echo "      Report exit code: $REPORT_EXIT"
+
+# === FINAL REPORT ============================================================
+echo ""
+echo "============================================"
+echo "Training: $TRAIN_EXIT | Predict: $PREDICT_EXIT | Report: $REPORT_EXIT"
 echo "Outputs:"
-ls -lh "/scratch/user/${USER}/imos_wave/outputs/" 2>/dev/null || echo "  (none)"
-
-echo ""
+ls -lh "$SCRATCH_IMOS/outputs/" 2>/dev/null || true
+ls "$SCRATCH_IMOS/reports/" 2>/dev/null | head -20 || true
+echo "JOB COMPLETE — $(date)"
 echo "============================================"
-echo "JOB COMPLETE"
-echo "============================================"
-exit $PIPELINE_EXIT
+exit $TRAIN_EXIT

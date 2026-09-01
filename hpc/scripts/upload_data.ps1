@@ -66,11 +66,12 @@ if (Test-Path $srcDir) {
     Write-Host "      WARNING: src/ directory not found at $srcDir"
 }
 
-# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml)
+# Step 4: Upload job scripts (slurm, tests, conda setup, environment.yml, profiler)
 Write-Host ""
-Write-Host "[4/4] Uploading job scripts..."
+Write-Host "[4/5] Uploading job scripts..."
 $scriptNames = @("run_job.slurm", "env_check.py", "smoke_test.py", "extended_test.py",
-                 "Pipeline_libraries_test.py", "setup_conda.sh", "environment.yml")
+                 "Pipeline_libraries_test.py", "setup_conda.sh", "environment.yml",
+                 "profile_bg.py")
 $envYmlPath = Join-Path (Split-Path -Parent $PSScriptRoot) "environment.yml"
 foreach ($name in $scriptNames) {
     if ($name -eq "environment.yml") { $localPath = $envYmlPath }
@@ -83,6 +84,33 @@ foreach ($name in $scriptNames) {
     }
 }
 Write-Host "      Job scripts uploaded!"
+
+# Step 5: Upload the reporting system (hpc/reporting, config, requirements)
+Write-Host ""
+Write-Host "[5/5] Uploading reporting system..."
+$hpcDir = Split-Path -Parent $PSScriptRoot                 # hpc/
+$repoDir = Split-Path -Parent $hpcDir                       # repo root
+ssh -i "$SshKey" "$Target" "mkdir -p $RemoteDir/hpc/reporting $RemoteDir/config"
+
+$reportingDir = Join-Path $hpcDir "reporting"
+if (Test-Path $reportingDir) {
+    scp -i "$SshKey" -r "$reportingDir" "${Target}:${RemoteDir}/hpc/"
+    Write-Host "      Uploaded: hpc/reporting/"
+} else {
+    Write-Host "      WARNING: hpc/reporting/ not found"
+}
+scp -i "$SshKey" (Join-Path $hpcDir "__init__.py") "${Target}:${RemoteDir}/hpc/"
+foreach ($f in @("config/report_config.yaml", "config/report_config_hpc.yaml",
+                 "requirements-report.txt")) {
+    $localPath = Join-Path $repoDir ($f -replace "/", "\")
+    if (Test-Path $localPath) {
+        $remotePath = if ($f -like "config/*") { "${Target}:${RemoteDir}/config/" }
+                      else                      { "${Target}:${RemoteDir}/scripts/" }
+        scp -i "$SshKey" "$localPath" "$remotePath"
+        Write-Host "      Uploaded: $f"
+    }
+}
+Write-Host "      Reporting system uploaded!"
 
 Write-Host ""
 Write-Host "=== DONE ==="
