@@ -79,13 +79,16 @@ python -c 'import torch; print(f"      GPU: {torch.cuda.get_device_name(0)} ({to
 export CUDA_LAUNCH_BLOCKING=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export HF_HOME="/scratch/user/${USER}/imos_wave/.cache/huggingface"
-export HF_TOKEN="${HF_TOKEN:-YOUR_HF_TOKEN}"   # NEVER commit a real token; set env var or edit locally
 export TMPDIR="/scratch/user/${USER}/imos_wave/tmp"
 mkdir -p "$HF_HOME" "$TMPDIR"
 
-# Verify HF token works before spending GPU time on Llama
-echo "      Verifying HF token..."
-python -c "
+# HF token: NEVER on a command line (visible via ps/sacct). Set the HF_TOKEN
+# env var before sbatch; run_pipeline.py reads it from the environment.
+# Note: an env var set with `export` is visible to processes in the job, not
+# to other users — the command line of srun IS visible to anyone on the node.
+if [ -n "${HF_TOKEN:-}" ]; then
+    echo "      Verifying HF token..."
+    python -c "
 from huggingface_hub import HfApi
 api = HfApi()
 try:
@@ -95,6 +98,9 @@ except Exception as e:
     print(f'      HF token: [FAIL] {e}')
     print('      Llama-3.1-8B will be SKIPPED')
 " 2>&1
+else
+    echo "      HF_TOKEN not set — Llama-3.1-8B will be SKIPPED"
+fi
 
 # === RUN PIPELINE ===
 echo ""
@@ -108,8 +114,7 @@ srun python src/run_pipeline.py \
     --model all \
     --epochs 80 \
     --batch_size 128 \
-    --llama_batch_size 4 \
-    --hf_token "${HF_TOKEN:-}"
+    --llama_batch_size 4
 
 # Predict-only job (after training completes) — swap the srun above for this:
 # srun python src/run_pipeline.py \
