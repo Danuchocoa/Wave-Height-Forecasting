@@ -89,9 +89,10 @@ training: re-run cells 1–5 and 10–14 — the pipeline resumes from its atomi
 checkpoints on Drive.
 
 > ⚠️ **Security:** the HF token lives in the environment cell (owner's
-> instruction: token directly in the code). This committed build contains a
-> placeholder; the owner's personal build (`dist/`) has the real token. Do not
-> share the personal build outside the team — rotate the token at
+> instruction: token directly in the code). **Llama training is mandatory** —
+> this committed build contains a placeholder and FAILS FAST at the env cell;
+> the owner's personal build (`dist/`) has the real token. Do not share the
+> personal build outside the team — rotate the token at
 > huggingface.co/settings/tokens if it leaks."""
 
 CELL_RUNTIME = """# ----------------------------------------------------------------------------
@@ -197,13 +198,13 @@ os.environ["SCRATCH_IMOS"]             = "/content/drive/MyDrive/IMOS"  # durabl
 # in this notebook code.
 HF_TOKEN = "__HF_TOKEN__"
 if HF_TOKEN.startswith("hf_PLACEHOLDER") or HF_TOKEN == "__HF_TOKEN__":
-    print("WARNING: HF_TOKEN is a PLACEHOLDER -> Llama will be SKIPPED during")
-    print("training (FPT + GBR + the full report still run). To enable Llama,")
-    print("rebuild this notebook with:")
-    print("    python scripts/build_colab_notebook.py --personal")
-else:
-    os.environ["HF_TOKEN"] = HF_TOKEN
-    print("HF_TOKEN configured (value not printed).")"""
+    raise RuntimeError(
+        "Llama training is REQUIRED and this notebook was built without a real "
+        "HF token (placeholder). Rebuild it with:\n"
+        "    python scripts/build_colab_notebook.py --personal --hf-token hf_xxx\n"
+        "and re-upload the personal build from dist/.")
+os.environ["HF_TOKEN"] = HF_TOKEN
+print("HF_TOKEN configured (value not printed).")"""
 
 CELL_TREE = """# ----------------------------------------------------------------------------
 # [5] MATERIALIZE — directory tree + local dataset copy.
@@ -324,6 +325,14 @@ res = json.load(open(OUT + "/results.json", encoding="utf-8"))
 for name, m in res.items():
     if isinstance(m, dict) and "rmse" in m:
         print("  %-26s RMSE=%.4f m  R2=%.4f" % (name, m["rmse"], m["r2"]))
+
+# Llama is MANDATORY for the paper run — do not let a silent skip through.
+if MODELS in ("all", "llama") and "Llama-3.1-8B+LoRA" not in res:
+    raise RuntimeError(
+        "Llama training is REQUIRED but produced no results (search the log "
+        "above for 'Llama FAILED'). Usual causes: invalid HF token or gated "
+        "model access. Fix, then re-run this cell — training resumes from the "
+        "checkpoints on Drive.")
 print("Results:", OUT + "/results.json")"""
 
 CELL_PREDICT_DOC = """### [16] PREDICT — forecast exports
@@ -405,7 +414,7 @@ models = {k for k, v in res.items() if isinstance(v, dict) and "rmse" in v}
 checks = []
 checks.append(("Persistence + FPT + GBR in results.json",
                {"Persistence", "FastPatchTransformer", "GradientBoosting"} <= models, True))
-checks.append(("Llama-3.1-8B+LoRA trained", "Llama-3.1-8B+LoRA" in models, False))
+checks.append(("Llama-3.1-8B+LoRA trained", "Llama-3.1-8B+LoRA" in models, True))
 checks.append(("per_station metrics present", "per_station" in res, True))
 checks.append(("config block present", "config" in res, True))
 for f in ("predictions_FastPatchTransformer.csv",

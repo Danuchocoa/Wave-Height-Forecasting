@@ -199,7 +199,8 @@ copies in `scripts/colab/`) → `--model all --epochs 80 --batch_size 128
 re-running resumes from the atomic checkpoints on Drive (FPT epoch-level,
 Llama best-level; GBR re-runs its search).
 
-> The committed notebook contains a token placeholder (cell 4 warns); the
+> **Llama training is mandatory.** The committed notebook contains a token
+> placeholder and fails fast at the environment cell if it is missing; the
 > `--personal` build bakes the real HF token into `dist/` (git-ignored) per
 > the owner's instruction that the token lives directly in the code. Do not
 > share the personal build.
