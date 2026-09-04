@@ -200,8 +200,8 @@ HF_TOKEN = "__HF_TOKEN__"
 if HF_TOKEN.startswith("hf_PLACEHOLDER") or HF_TOKEN == "__HF_TOKEN__":
     raise RuntimeError(
         "Llama training is REQUIRED and this notebook was built without a real "
-        "HF token (placeholder). Rebuild it with:\n"
-        "    python scripts/build_colab_notebook.py --personal --hf-token hf_xxx\n"
+        "HF token (placeholder). Rebuild it with:\\n"
+        "    python scripts/build_colab_notebook.py --personal --hf-token hf_xxx\\n"
         "and re-upload the personal build from dist/.")
 os.environ["HF_TOKEN"] = HF_TOKEN
 print("HF_TOKEN configured (value not printed).")"""
