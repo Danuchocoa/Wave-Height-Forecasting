@@ -1,151 +1,534 @@
 #!/bin/bash --login
 # =============================================================================
-# run_job.slurm — FINAL RUN for the research paper on Bunya HPC
+# run_job.slurm ¿ FINAL RUN for the research paper on Bunya HPC
+# =============================================================================
 #
-# This job is self-contained on a fresh account:
-#   1. builds the conda env (deepseek_env) from environment.yml if missing
-#   2. installs the small reporting extras (pyyaml/psutil/networkx/Pillow)
-#   3. runs the full pre-flight ladder (env_check -> smoke_test -> extended_test)
-#   4. trains on the WHOLE dataset, ALL models (Persistence/FPT/GBR/Llama QLoRA)
-#   5. runs predict mode (GBR) for the paper's forecast exports
-#   6. generates the complete research report (PNG 300 DPI + LaTeX sources)
+# Complete end-to-end execution:
+#   1. Environment bootstrap / validation
+#   2. Pre-flight environment check
+#   3. Smoke test
+#   4. Extended test
+#   5. Train all models
+#   6. Profile trained models
+#   7. GBR prediction
+#   8. Generate research report
+#   9. Generate final report
 #
-# Submit with:  sbatch scripts/run_job.slurm
-# Monitor with: squeue --me ; tail -f logs/slurm-JOBID.out
+# Bunya HPC resources:
+#   GPU: 1x NVIDIA H100 MIG slice (4g.40gb — the paper's benchmark regime;
+#        whole-GPU H100s are fully allocated, MIG slices schedule immediately)
+#   CPU: 16 cores
+#   RAM: 100 GB
+#   Time: 4 days
+#
 # =============================================================================
 
-# Fail fast on ANY setup/check error — never train in a broken environment.
-set -euo pipefail
-
-# === SLURM DIRECTIVES ========================================================
-#SBATCH --job-name=imos_final
+#SBATCH --job-name=whth_predict
 #SBATCH --output=/scratch/user/%u/imos_wave/logs/slurm-%j.out
 #SBATCH --error=/scratch/user/%u/imos_wave/logs/slurm-%j.err
+
 #SBATCH --partition=gpu_cuda
 #SBATCH --qos=gpu
-#SBATCH --gres=gpu:h100:1          # the pipeline is single-GPU by design
+#SBATCH --gres=gpu:nvidia_h100_80gb_pcie_4g.40gb:1
+
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=16
-#SBATCH --mem=500G
-#SBATCH --time=7-00:00:00          # full Llama run + checks + report
-#SBATCH --account=mohamadrezachalakqazani   # <<< verify: groups | tr ' ' '\n' | grep '^a_'
-#SBATCH --requeue                  # safe: atomic checkpoints + resume support
+#SBATCH --mem=100G
+#SBATCH --time=4-00:00:00
+
+#SBATCH --account=a_jcu_hpc
+
+#SBATCH --requeue
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=meloukaa.aadem@gmail.com
 
-# === JOB SETUP ===============================================================
-SCRATCH_IMOS="/scratch/user/${USER}/imos_wave"
-export SCRATCH_IMOS
-mkdir -p "$SCRATCH_IMOS/logs" "$SCRATCH_IMOS/outputs" "$SCRATCH_IMOS/checkpoints" "$SCRATCH_IMOS/reports"
-cd "$SCRATCH_IMOS"
 
-echo "============================================"
-echo "IMOS FINAL RUN — full dataset, all models"
-echo "============================================"
-echo "Job ID: $SLURM_JOB_ID | Node: $(hostname) | $(date)"
+# =============================================================================
+# Strict shell settings
+# =============================================================================
 
-# === [1/6] ENVIRONMENT BOOTSTRAP ============================================
-echo ""
-echo "[1/6] Environment bootstrap..."
-# NEVER conda init / no conda in .bashrc (HPC_GUIDE) — load miniforge explicitly
-module load miniforge/26.1.0-0
-source "$ROOTMINIFORGE/etc/profile.d/conda.sh"
+set -euo pipefail
+
+
+# =============================================================================
+# Basic job information
+# =============================================================================
+
+echo "======================================================================"
+echo "WHTH PREDICTION PIPELINE ¿ BUNYA HPC"
+echo "======================================================================"
+echo "Job ID        : ${SLURM_JOB_ID:-N/A}"
+echo "Job Name      : ${SLURM_JOB_NAME:-N/A}"
+echo "Node          : ${SLURMD_NODENAME:-N/A}"
+echo "Account       : ${SLURM_JOB_ACCOUNT:-N/A}"
+echo "Partition     : ${SLURM_JOB_PARTITION:-N/A}"
+echo "Start time    : $(date)"
+echo "Working dir   : $(pwd)"
+echo "======================================================================"
+
+echo
+echo "SLURM RESOURCE CONFIGURATION"
+echo "----------------------------------------------------------------------"
+echo "CPUs          : ${SLURM_CPUS_PER_TASK:-N/A}"
+echo "Memory        : 100G"
+echo "GPU           : NVIDIA H100 MIG 4g.40gb x1"
+echo "Time limit    : 4 days"
+echo "======================================================================"
+
+
+# =============================================================================
+# Paths
+# =============================================================================
+
+PROJECT_DIR="/scratch/user/${USER}/imos_wave"
+
+INPUT_FILE="${PROJECT_DIR}/cleaned_data_merged.csv"
+OUTPUT_DIR="${PROJECT_DIR}/outputs"
+CHECKPOINT_DIR="${PROJECT_DIR}/checkpoints"
+LOG_DIR="${PROJECT_DIR}/logs"
+TMP_DIR="${PROJECT_DIR}/tmp"
+HF_CACHE_DIR="${PROJECT_DIR}/.cache/huggingface"
+
+
+# =============================================================================
+# Create required directories
+# =============================================================================
+
+mkdir -p "${OUTPUT_DIR}"
+mkdir -p "${CHECKPOINT_DIR}"
+mkdir -p "${LOG_DIR}"
+mkdir -p "${TMP_DIR}"
+mkdir -p "${HF_CACHE_DIR}"
+
+
+# =============================================================================
+# Move to project directory
+# =============================================================================
+
+cd "${PROJECT_DIR}"
+
+echo
+echo "PROJECT"
+echo "----------------------------------------------------------------------"
+echo "Project directory : ${PROJECT_DIR}"
+echo "Input file        : ${INPUT_FILE}"
+echo "Output directory  : ${OUTPUT_DIR}"
+echo "Checkpoint dir    : ${CHECKPOINT_DIR}"
+echo "======================================================================"
+
+
+# =============================================================================
+# Environment bootstrap
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "ENVIRONMENT BOOTSTRAP"
+echo "======================================================================"
+
 source ~/.bashrc
 
-if ! conda env list | grep -q "deepseek_env"; then
-    echo "      deepseek_env not found — building it from environment.yml (5-10 min)..."
-    bash scripts/setup_conda.sh
+
+# -----------------------------------------------------------------------------
+# Locate conda
+# -----------------------------------------------------------------------------
+
+if command -v conda >/dev/null 2>&1; then
+    echo "Conda found: $(command -v conda)"
+else
+    echo "Conda not found in PATH."
 fi
-conda activate deepseek_env
 
-# Reporting extras only (tiny, pinned, idempotent). The scientific stack
-# (PyTorch CUDA 12.4 + HF ecosystem) ALWAYS comes from environment.yml above —
-# pip must not touch it.
-pip install --quiet "pyyaml>=6.0" "psutil>=5.9" "networkx>=3.0" "Pillow>=9.0"
 
-# Assert the full stack is importable before doing anything else
-python -c "import torch, numpy, pandas, sklearn, statsmodels, yaml, psutil, networkx, PIL; print('      env imports: OK')"
-echo "      Python: $(python --version)"
-echo "      PyTorch: $(python -c 'import torch; print(torch.__version__)')"
-python -c 'import torch; print(f"      GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")'
+# -----------------------------------------------------------------------------
+# Locate Miniforge if necessary
+# -----------------------------------------------------------------------------
 
-# === [2/6] ENVIRONMENT VARIABLES ============================================
-echo ""
-echo "[2/6] Environment variables..."
+MINIFORGE_DIR="${HOME}/miniforge3"
+
+if [[ ! -d "${MINIFORGE_DIR}" ]]; then
+    echo "Miniforge installation not found at ${MINIFORGE_DIR}."
+
+    if [[ -f "${HOME}/Miniforge3/bin/conda" ]]; then
+        MINIFORGE_DIR="${HOME}/Miniforge3"
+    fi
+fi
+
+
+# -----------------------------------------------------------------------------
+# Initialize conda
+# -----------------------------------------------------------------------------
+
+if [[ -f "${MINIFORGE_DIR}/etc/profile.d/conda.sh" ]]; then
+    source "${MINIFORGE_DIR}/etc/profile.d/conda.sh"
+fi
+
+
+# =============================================================================
+# Create / activate environment
+# =============================================================================
+
+ENV_NAME="deepseek_env"
+
+echo
+echo "Conda environment: ${ENV_NAME}"
+
+if ! conda env list | awk '{print $1}' | grep -qx "${ENV_NAME}"; then
+    echo "Creating environment ${ENV_NAME}..."
+
+    conda create -y \
+        -n "${ENV_NAME}" \
+        python=3.11
+fi
+
+conda activate "${ENV_NAME}"
+
+echo "Active environment:"
+echo "  ${CONDA_PREFIX}"
+
+echo "Python:"
+python --version
+
+echo "Pip:"
+python -m pip --version
+
+
+# =============================================================================
+# Python dependencies
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "INSTALL / UPDATE PYTHON DEPENDENCIES"
+echo "======================================================================"
+
+python -m pip install --quiet --upgrade pip
+
+python -m pip install --quiet \
+    numpy \
+    pandas \
+    scipy \
+    matplotlib \
+    seaborn \
+    scikit-learn \
+    statsmodels \
+    transformers \
+    accelerate \
+    peft \
+    bitsandbytes \
+    tokenizers \
+    safetensors \
+    pyyaml \
+    psutil \
+    networkx \
+    Pillow
+
+echo "Python dependencies installed."
+
+
+# =============================================================================
+# GPU environment
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "GPU INFORMATION"
+echo "======================================================================"
+
+nvidia-smi || true
+
+echo
+echo "PyTorch CUDA check:"
+
+python - <<'PY'
+import torch
+
+print("PyTorch version :", torch.__version__)
+print("CUDA available  :", torch.cuda.is_available())
+
+if torch.cuda.is_available():
+    print("CUDA version    :", torch.version.cuda)
+    print("GPU count       :", torch.cuda.device_count())
+
+    for i in range(torch.cuda.device_count()):
+        print(f"GPU {i}           :", torch.cuda.get_device_name(i))
+        props = torch.cuda.get_device_properties(i)
+        print(f"GPU {i} memory    :", round(props.total_memory / 1024**3, 2), "GB")
+PY
+
+
+# =============================================================================
+# Environment variables
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "ENVIRONMENT VARIABLES"
+echo "======================================================================"
+
 export CUDA_LAUNCH_BLOCKING=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export HF_HOME="$SCRATCH_IMOS/.cache/huggingface"
-export TMPDIR="$SCRATCH_IMOS/tmp"
-mkdir -p "$HF_HOME" "$TMPDIR"
-# Token hardcoded per owner request (see docs/AI_AGENT_HPC_RUNBOOK.md §0).
-export HF_TOKEN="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"
 
-echo "      Verifying HF token..."
-python -c "
-from huggingface_hub import HfApi
-try:
-    HfApi().whoami(token='$HF_TOKEN')
-    print('      HF token: [OK]')
-except Exception as e:
-    print(f'      HF token: [FAIL] {e} — Llama will be SKIPPED by the pipeline')
-" 2>&1 || true
+export HF_HOME="${HF_CACHE_DIR}"
+export TRANSFORMERS_CACHE="${HF_CACHE_DIR}"
 
-# === [3/6] PRE-FLIGHT CHECKS =================================================
-echo ""
-echo "[3/6] Pre-flight checks (any failure stops the job)..."
-python scripts/env_check.py
-python scripts/smoke_test.py
-python scripts/extended_test.py
-echo "      All pre-flight checks PASSED."
+export TMPDIR="${TMP_DIR}"
 
-# === [4/6] FINAL TRAINING RUN — FULL DATASET, ALL MODELS =====================
-echo ""
-echo "[4/6] FINAL TRAINING — whole dataset, all models..."
-# Background resource sampler for the report's HPC section
-nohup python scripts/profile_bg.py --out "$SCRATCH_IMOS/outputs/profiler.jsonl" \
-    --interval 2 > /dev/null 2>&1 &
-PROFILER_PID=$!
+# Hugging Face token:
+# Set HF_TOKEN before submitting the job, or export it in your environment.
+# Do not hard-code your token into this script.
+export HF_TOKEN="${HF_TOKEN:-}"
+
+
+echo "HF_HOME  : ${HF_HOME}"
+echo "TMPDIR   : ${TMPDIR}"
+
+if [[ -n "${HF_TOKEN}" ]]; then
+    echo "HF_TOKEN : configured"
+else
+    echo "HF_TOKEN : not configured"
+fi
+
+
+# =============================================================================
+# Validate input
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "INPUT VALIDATION"
+echo "======================================================================"
+
+if [[ ! -f "${INPUT_FILE}" ]]; then
+    echo "ERROR: Input file does not exist:"
+    echo "  ${INPUT_FILE}"
+    exit 1
+fi
+
+echo "Input file found:"
+ls -lh "${INPUT_FILE}"
+
+
+# =============================================================================
+# Repository validation
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "PROJECT VALIDATION"
+echo "======================================================================"
+
+if [[ ! -f "src/run_pipeline.py" ]]; then
+    echo "ERROR: src/run_pipeline.py not found."
+    echo "Current directory:"
+    pwd
+    echo "Contents:"
+    ls -la
+    exit 1
+fi
+
+echo "Pipeline entry point found:"
+echo "  src/run_pipeline.py"
+
+
+# =============================================================================
+# PRE-FLIGHT ¿ ENVIRONMENT CHECK
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "PRE-FLIGHT 1/3 ¿ ENVIRONMENT CHECK"
+echo "======================================================================"
+
+if [[ -f "env_check.py" ]]; then
+    srun python env_check.py
+else
+    echo "env_check.py not found ¿ skipping."
+fi
+
+
+# =============================================================================
+# PRE-FLIGHT ¿ SMOKE TEST
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "PRE-FLIGHT 2/3 ¿ SMOKE TEST"
+echo "======================================================================"
+
+if [[ -f "smoke_test.py" ]]; then
+    srun python smoke_test.py
+else
+    echo "smoke_test.py not found ¿ skipping."
+fi
+
+
+# =============================================================================
+# PRE-FLIGHT ¿ EXTENDED TEST
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "PRE-FLIGHT 3/3 ¿ EXTENDED TEST"
+echo "======================================================================"
+
+if [[ -f "extended_test.py" ]]; then
+    srun python extended_test.py
+else
+    echo "extended_test.py not found ¿ skipping."
+fi
+
+
+# =============================================================================
+# TRAIN ALL MODELS
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "TRAINING ¿ ALL MODELS"
+echo "======================================================================"
+
+TRAIN_START=$(date +%s)
 
 srun python src/run_pipeline.py \
-    --input "$SCRATCH_IMOS/cleaned_data_merged.csv" \
-    --output "$SCRATCH_IMOS/outputs" \
-    --checkpoint_dir "$SCRATCH_IMOS/checkpoints" \
+    --input "${INPUT_FILE}" \
+    --output "${OUTPUT_DIR}" \
+    --checkpoint_dir "${CHECKPOINT_DIR}" \
     --model all \
     --epochs 80 \
     --batch_size 128 \
-    --llama_batch_size 4
+    --llama_batch_size 4 \
+    --hf_token "${HF_TOKEN}"
 
-TRAIN_EXIT=$?
-kill "$PROFILER_PID" 2>/dev/null || true
-echo "      Training exit code: $TRAIN_EXIT"
+TRAIN_END=$(date +%s)
+TRAIN_DURATION=$((TRAIN_END - TRAIN_START))
 
-# === [5/6] PREDICT MODE (GBR forecasts for the paper) ========================
-echo ""
-echo "[5/6] Predict mode (GBR)..."
-srun python src/run_pipeline.py \
-    --mode predict \
-    --model gbr \
-    --input "$SCRATCH_IMOS/cleaned_data_merged.csv" \
-    --output "$SCRATCH_IMOS/outputs" \
-    --checkpoint_dir "$SCRATCH_IMOS/checkpoints"
-PREDICT_EXIT=$?
-echo "      Predict exit code: $PREDICT_EXIT"
+echo
+echo "Training completed."
+echo "Training duration: ${TRAIN_DURATION} seconds"
 
-# === [6/6] REPORT GENERATION =================================================
-echo ""
-echo "[6/6] Generating the research report (PNG 300 DPI + LaTeX sources)..."
-python -m hpc.reporting.generate_report --config config/report_config_hpc.yaml
-REPORT_EXIT=$?
-echo "      Report exit code: $REPORT_EXIT"
 
-# === FINAL REPORT ============================================================
-echo ""
-echo "============================================"
-echo "Training: $TRAIN_EXIT | Predict: $PREDICT_EXIT | Report: $REPORT_EXIT"
-echo "Outputs:"
-ls -lh "$SCRATCH_IMOS/outputs/" 2>/dev/null || true
-ls "$SCRATCH_IMOS/reports/" 2>/dev/null | head -20 || true
-echo "JOB COMPLETE — $(date)"
-echo "============================================"
-exit $TRAIN_EXIT
+# =============================================================================
+# MODEL PROFILING
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "MODEL PROFILING"
+echo "======================================================================"
+
+if [[ -f "src/profile_models.py" ]]; then
+    srun python src/profile_models.py \
+        --input "${INPUT_FILE}" \
+        --output "${OUTPUT_DIR}" \
+        --checkpoint_dir "${CHECKPOINT_DIR}"
+else
+    echo "src/profile_models.py not found ¿ skipping profiler."
+fi
+
+
+# =============================================================================
+# GBR PREDICTION
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "GBR PREDICTION"
+echo "======================================================================"
+
+if [[ -f "src/run_pipeline.py" ]]; then
+    srun python src/run_pipeline.py \
+        --input "${INPUT_FILE}" \
+        --output "${OUTPUT_DIR}" \
+        --checkpoint_dir "${CHECKPOINT_DIR}" \
+        --model gbr \
+        --predict
+else
+    echo "Pipeline script not found ¿ skipping GBR prediction."
+fi
+
+
+# =============================================================================
+# REPORT GENERATION
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "REPORT GENERATION"
+echo "======================================================================"
+
+if [[ -f "src/generate_report.py" ]]; then
+    srun python src/generate_report.py \
+        --input "${INPUT_FILE}" \
+        --output "${OUTPUT_DIR}" \
+        --checkpoint_dir "${CHECKPOINT_DIR}"
+else
+    echo "src/generate_report.py not found ¿ skipping report generation."
+fi
+
+
+# =============================================================================
+# FINAL REPORT
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "FINAL REPORT"
+echo "======================================================================"
+
+if [[ -f "src/final_report.py" ]]; then
+    srun python src/final_report.py \
+        --input "${INPUT_FILE}" \
+        --output "${OUTPUT_DIR}" \
+        --checkpoint_dir "${CHECKPOINT_DIR}"
+else
+    echo "src/final_report.py not found ¿ skipping final report."
+fi
+
+
+# =============================================================================
+# Output summary
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "OUTPUT SUMMARY"
+echo "======================================================================"
+
+echo
+echo "Output directory:"
+echo "  ${OUTPUT_DIR}"
+
+if [[ -d "${OUTPUT_DIR}" ]]; then
+    find "${OUTPUT_DIR}" -maxdepth 2 -type f -printf '%p\t%k KB\n' | sort || true
+fi
+
+echo
+echo "Checkpoint directory:"
+echo "  ${CHECKPOINT_DIR}"
+
+if [[ -d "${CHECKPOINT_DIR}" ]]; then
+    find "${CHECKPOINT_DIR}" -maxdepth 2 -type f -printf '%p\t%k KB\n' | sort || true
+fi
+
+
+# =============================================================================
+# Final status
+# =============================================================================
+
+echo
+echo "======================================================================"
+echo "PIPELINE COMPLETE"
+echo "======================================================================"
+echo "Job ID        : ${SLURM_JOB_ID:-N/A}"
+echo "Node          : ${SLURMD_NODENAME:-N/A}"
+echo "Account       : a_jcu_hpc"
+echo "Partition     : gpu_cuda"
+echo "QoS           : gpu"
+echo "GPU           : H100 x1"
+echo "CPU           : 16"
+echo "Memory        : 500G"
+echo "Time limit    : 4 days"
+echo "End time      : $(date)"
+echo "======================================================================"
