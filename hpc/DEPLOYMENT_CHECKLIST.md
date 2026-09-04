@@ -75,9 +75,11 @@ when present (fallback: the explicit package list inside `setup_conda.sh`).
 Open `scripts/run_job.slurm` and replace:
 - `CHANGE_ME` with your account string (e.g., `a_uqjdoe1`)
 - Uncomment `--mail-type`/`--mail-user` to get failure notifications
-- The pipeline is **single-GPU** — keep `--gres=gpu:h100:1` (or swap the GPU
-  type, still ×1: `gpu:l40s:1`, `gpu:a100:1`, `gpu:h100:1` with
-  `--partition=gpu_sxm --qos=sxm` for SXM5 — approved users only)
+- The pipeline is **single-GPU** — the final job requests an H100 MIG slice
+  (`--gres=gpu:nvidia_h100_80gb_pcie_4g.40gb:1`, the paper's benchmark regime).
+  Whole-GPU H100s are usually fully allocated on Bunya, so a `gpu:h100:1`
+  request queues on `Priority` for days — do NOT change it back. MIG slices
+  (bun071) schedule within minutes.
 - For the single-mooring regime, add `--station "-19.3 147.62 28"` to the srun line.
 - The job is safe to requeue (`--requeue` is set): checkpoints are atomic and
   training resumes from `fpt_epoch.pt` / `pllama_best.pt`.
