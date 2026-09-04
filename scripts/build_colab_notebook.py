@@ -79,7 +79,7 @@ prediction and reporting system embedded verbatim from the repo.
 |---|---|---|
 | 1–5 | env bootstrap | fingerprint, Drive mount, pip installs, env vars, source tree |
 | 10–12 | pre-flight ladder | `env_check_colab` → `smoke_test_colab` → `extended_test_colab` |
-| 14 | train (stage 5) | `--model all --epochs 80 --batch_size 128 --llama_batch_size 4` |
+| 14 | train (stage 5) | per-model: `--epochs 80 --batch_size 128 --llama_batch_size 4` (skips trained models) |
 | 16 | predict (stage 7) | `--mode predict --model gbr` |
 | 18 | report (stage 8) | research report — ~100 figures (PNG 300 DPI + LaTeX) |
 | 19 | — | verify + export checklist |
@@ -269,33 +269,79 @@ CELL_TRAIN_DOC = """### [14] TRAIN — what to expect
 
 - **Durations (A100, whole dataset):** FPT a few minutes; GBR RandomizedSearchCV
   ~15–30 min; Llama ≈ 16 GB base-model download + 80 LoRA epochs (the dominant
-  cost, hours). The full cell typically fits one Colab Pro+ session.
-- **Resume after a session death:** re-run cells 1–5 and 10–12, then this cell.
+  cost, hours).
+- **No re-training:** each model trains in its own invocation and is merged
+  into `results.json` on Drive. Re-running this cell trains ONLY the models
+  still missing from `results.json` (set `RETRAIN = ["gbr"]` to force one).
   - FPT resumes epoch-by-epoch from `checkpoints/fpt_epoch.pt` (model + optimizer + scheduler).
   - Llama resumes from `checkpoints/pllama_best.pt` (LoRA weights; the base model is re-downloaded).
-  - GBR has no resume — its 15-iteration search re-runs (idempotent).
-  - `results.json` is written only when this cell completes.
+  - GBR has no resume — if forced to retrain, its 15-iteration search re-runs.
+- **Failures are shown:** if a model produces no results, the last 50 lines of
+  `outputs/pipeline.log` (Drive) are printed and the cell raises — fix the
+  cause (usually the HF token/gated-model access) and re-run; nothing re-trains.
 - **Session limits:** a RUNNING cell keeps the VM alive — closing the browser
-  tab does not stop it. The ~90-min idle limit applies only BETWEEN cells
-  (Colab Pro+ sessions cap at ~24 h, free tier ~12 h; with resume even
-  interrupted runs make progress).
-- Checkpoints train fresh on Colab (Drive starts empty); Bunya checkpoints are
-  not reused (torch/sklearn version drift)."""
+  tab does not stop it. The ~90-min idle limit applies only BETWEEN cells."""
 
 CELL_TRAIN = """# ----------------------------------------------------------------------------
 # [14] TRAIN — slurm stage-5 parity:
-#       --model all --epochs 80 --batch_size 128 --llama_batch_size 4
-#       (whole dataset, all moorings, no --station). Token via env only (S1).
-#       profile_bg.py samples GPU/CPU into profiler.jsonl for the HPC figures.
+#       --epochs 80 --batch_size 128 --llama_batch_size 4, whole dataset, all
+#       moorings, no --station. Token via env only (S1).
+#
+#       ALREADY-TRAINED MODELS ARE SKIPPED: each requested model trains in its
+#       own invocation and is merged into results.json on Drive. Re-running
+#       this cell after a crash/failure only trains what is missing (Llama
+#       resumes from pllama_best.pt, FPT from fpt_epoch.pt). Set RETRAIN to
+#       force a model. If a model produces no results, the last lines of
+#       outputs/pipeline.log are printed so the cause is visible.
 # ----------------------------------------------------------------------------
 import os, shutil, subprocess, sys, time, json
 
 MODELS = "all"          # knob: "all" | "fpt" | "gbr" | "llama"   (all = full paper run)
+RETRAIN = []            # e.g. ["gbr"] to force re-training despite existing results
 
 SRC       = "/content/imos"
 OUT       = "/content/drive/MyDrive/IMOS/outputs"
 CKPT      = "/content/drive/MyDrive/IMOS/checkpoints"
 LOCAL_OUT = SRC + "/outputs"
+
+MODEL_NAMES = {"fpt": "FastPatchTransformer", "gbr": "GradientBoosting",
+               "llama": "Llama-3.1-8B+LoRA"}
+
+
+def _read_results():
+    p = OUT + "/results.json"
+    if not os.path.isfile(p):
+        return {}
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _merge_results(res, new):
+    merged = dict(res)
+    for k, v in new.items():
+        if k == "per_station":
+            for lab, ms in v.items():
+                merged.setdefault("per_station", {}).setdefault(lab, {}).update(ms)
+        elif k == "config":
+            cfg = dict(v)
+            old_hist = merged.get("config", {}).get("fpt_history")
+            if old_hist is not None:
+                cfg["fpt_history"] = old_hist   # preserve the FPT training history
+            merged["config"] = cfg
+        else:
+            merged[k] = v
+    with open(OUT + "/results.json", "w", encoding="utf-8") as f:
+        json.dump(merged, f, indent=2)
+    return merged
+
+
+wanted = ["fpt", "gbr", "llama"] if MODELS == "all" else [MODELS]
+res = _read_results()
+todo = [m for m in wanted if MODEL_NAMES[m] not in res or m in RETRAIN]
+skipped = [m for m in wanted if m not in todo]
+if skipped:
+    print("Skipping already-trained models:", ", ".join(skipped),
+          "(set RETRAIN = %s to force)" % [MODEL_NAMES[m] for m in skipped])
 
 prof = subprocess.Popen(
     [sys.executable, SRC + "/hpc/scripts/profile_bg.py",
@@ -303,16 +349,34 @@ prof = subprocess.Popen(
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 t0 = time.time()
 try:
-    subprocess.run(
-        [sys.executable, SRC + "/hpc/src/run_pipeline.py",
-         "--input",            SRC + "/cleaned_data_merged.csv",
-         "--output",           OUT,
-         "--checkpoint_dir",   CKPT,
-         "--model",            MODELS,
-         "--epochs",           "80",
-         "--batch_size",       "128",
-         "--llama_batch_size", "4"],
-        cwd=SRC, check=True)
+    for m in todo:
+        print("")
+        print("=== TRAINING %s (%s) ===" % (m, MODEL_NAMES[m]))
+        subprocess.run(
+            [sys.executable, SRC + "/hpc/src/run_pipeline.py",
+             "--input",            SRC + "/cleaned_data_merged.csv",
+             "--output",           OUT,
+             "--checkpoint_dir",   CKPT,
+             "--model",            m,
+             "--epochs",           "80",
+             "--batch_size",       "128",
+             "--llama_batch_size", "4"],
+            cwd=SRC, check=True)
+        new_res = _read_results()
+        if MODEL_NAMES[m] not in new_res:
+            # The pipeline catches Llama failures internally — surface them.
+            log_path = OUT + "/pipeline.log"
+            if os.path.isfile(log_path):
+                lines = open(log_path, encoding="utf-8").read().splitlines()
+                print("")
+                print("--- last 50 pipeline.log lines ---")
+                print("\\n".join(lines[-50:]))
+            raise RuntimeError(
+                "Model %s produced no results — see the pipeline.log tail "
+                "above for the cause (e.g. 'Llama FAILED: ...'). Fix it and "
+                "re-run this cell: trained models are skipped automatically, "
+                "so nothing re-trains." % m)
+        res = _merge_results(res, new_res)
 finally:
     prof.terminate()
     prof.wait(timeout=10)
@@ -321,7 +385,6 @@ shutil.copyfile(LOCAL_OUT + "/profiler.jsonl", OUT + "/profiler.jsonl")
 
 print("")
 print("Training wall-clock: %.1f min" % ((time.time() - t0) / 60.0))
-res = json.load(open(OUT + "/results.json", encoding="utf-8"))
 for name, m in res.items():
     if isinstance(m, dict) and "rmse" in m:
         print("  %-26s RMSE=%.4f m  R2=%.4f" % (name, m["rmse"], m["r2"]))
@@ -329,10 +392,8 @@ for name, m in res.items():
 # Llama is MANDATORY for the paper run — do not let a silent skip through.
 if MODELS in ("all", "llama") and "Llama-3.1-8B+LoRA" not in res:
     raise RuntimeError(
-        "Llama training is REQUIRED but produced no results (search the log "
-        "above for 'Llama FAILED'). Usual causes: invalid HF token or gated "
-        "model access. Fix, then re-run this cell — training resumes from the "
-        "checkpoints on Drive.")
+        "Llama training is REQUIRED but no Llama results are in results.json. "
+        "See the per-model error output above.")
 print("Results:", OUT + "/results.json")"""
 
 CELL_PREDICT_DOC = """### [16] PREDICT — forecast exports
