@@ -17,9 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report_core import figure   # noqa: E402
 
 NODE_STYLE = dict(node_size=2600, node_color="#dbe7f3", edgecolors="#1f77b4",
-                  linewidths=1.4, font_size=9)
+                  linewidths=1.4)
 CRIT_STYLE = dict(node_size=2600, node_color="#fde0dd", edgecolors="#d62728",
-                  linewidths=2.0, font_size=9)
+                  linewidths=2.0)
 
 
 def _draw_dag(ctx, edges, critical, pos=None, title=""):
@@ -73,17 +73,13 @@ def pipeline_dag(ctx):
 def dataflow(ctx):
     edges = [
         ("raw IMOS CSVs", "merge_and_report.py"),
-        ("merge_and_report.py", "merged_wave_data.csv"),
-        ("merged_wave_data.csv", "export_for_hpc.py"),
-        ("export_for_hpc.py", "cleaned_data_merged.csv"),
-        ("cleaned_data_merged.csv", "upload_data.*"),
-        ("upload_data.*", "Bunya /scratch"),
-        ("Bunya /scratch", "sbatch run_job.slurm"),
-        ("sbatch run_job.slurm", "run_pipeline.py"),
-        ("run_pipeline.py", "checkpoints/"),
+        ("merge_and_report.py", "cleaned_data_merged.csv"),
+        ("cleaned_data_merged.csv", "Google Drive (MyDrive)"),
+        ("Google Drive (MyDrive)", "Colab notebook"),
+        ("Colab notebook", "run_pipeline.py"),
+        ("run_pipeline.py", "checkpoints/ (Drive)"),
         ("run_pipeline.py", "results.json + predictions"),
-        ("results.json + predictions", "rsync to ./results"),
-        ("rsync to ./results", "reporting system"),
+        ("results.json + predictions", "reporting system"),
         ("reporting system", "reports/ (PNG + .tex)"),
     ]
     _draw_dag(ctx, edges, [], title="End-to-end data flow")

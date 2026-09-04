@@ -34,6 +34,7 @@ def load_raw(cfg, refresh=False):
     df = pd.read_csv(path, low_memory=False, na_values=[""])
     df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
     df = df.set_index("TIME").sort_index()
+    df = df[df.index.notna()]   # rows without a parseable timestamp break year/month groupbys
     for c in df.columns:
         if c.endswith("_quality_control"):
             df[c] = pd.to_numeric(df[c], errors="coerce")

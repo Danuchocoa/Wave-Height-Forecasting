@@ -148,8 +148,11 @@ def tsne_grid(ctx):
 def mutual_info(ctx):
     from sklearn.feature_selection import mutual_info_regression
     _df, _s, feats_df, feat_cols, _w, _b = da.load_pipeline_view(ctx.cfg)
-    X = feats_df[feat_cols].sample(min(30000, len(feats_df)), random_state=42)
-    y = feats_df.loc[X.index, "WHTH_target"]
+    # Sample the FRAME once: the feature frame has duplicate timestamps across
+    # moorings, so `feats_df.loc[X.index]` would return more rows than X.
+    s = feats_df.sample(min(30000, len(feats_df)), random_state=42)
+    X = s[feat_cols]
+    y = s["WHTH_target"]
     mi = mutual_info_regression(X, y, random_state=42)
     order = np.argsort(mi)[::-1][:25]
     ctx.ax.barh([feat_cols[i] for i in order][::-1], mi[order][::-1], color="#1f77b4")
@@ -163,8 +166,10 @@ def dim_impact(ctx):
     from sklearn.model_selection import train_test_split
     from sklearn.feature_selection import mutual_info_regression
     _df, _s, feats_df, feat_cols, _w, _b = da.load_pipeline_view(ctx.cfg)
-    X = feats_df[feat_cols].sample(min(15000, len(feats_df)), random_state=42)
-    y = feats_df.loc[X.index, "WHTH_target"]
+    # Sample the FRAME once (duplicate timestamps across moorings — see mutual_info).
+    s = feats_df.sample(min(15000, len(feats_df)), random_state=42)
+    X = s[feat_cols]
+    y = s["WHTH_target"]
     mi = mutual_info_regression(X, y, random_state=42)
     order = np.argsort(mi)[::-1]
     Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, shuffle=False)

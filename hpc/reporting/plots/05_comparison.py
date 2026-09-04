@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report_core import figure            # noqa: E402
 import data_access as da                  # noqa: E402
-from _common import MODEL_COLORS, model_name_short, bootstrap_ci  # noqa: E402
+from _common import (MODEL_COLORS, SHORT_COLORS, model_name_short,
+                     bootstrap_ci)  # noqa: E402
 
 
 def _all_preds(ctx):
@@ -47,7 +48,7 @@ def leaderboard(ctx):
     x = np.arange(len(names))
     ctx.ax.bar(x, rmses, yerr=[np.array(rmses) - np.array(lows),
                                np.array(highs) - np.array(rmses)],
-               capsize=5, color=[MODEL_COLORS[k] for k in ps], alpha=0.85)
+               capsize=5, color=[SHORT_COLORS[k] for k in ps], alpha=0.85)
     ctx.ax.set_xticks(x, names)
     ctx.ax.set_ylabel("RMSE (m)")
     ctx.ax.set_title("Leaderboard with 95% paired-bootstrap CIs (1,000 resamples)")
@@ -109,8 +110,8 @@ def radar(ctx):
     ax = plt.subplot(111, projection="polar")
     for i, name in enumerate(names):
         vals = norm[i].tolist() + norm[i][:1].tolist()
-        ax.plot(angles, vals, label=name, color=MODEL_COLORS[list(ps)[i]])
-        ax.fill(angles, vals, alpha=0.1, color=MODEL_COLORS[list(ps)[i]])
+        ax.plot(angles, vals, label=name, color=SHORT_COLORS[list(ps)[i]])
+        ax.fill(angles, vals, alpha=0.1, color=SHORT_COLORS[list(ps)[i]])
     ax.set_xticks(angles[:-1], labels)
     ax.set_title("Model comparison radar (normalized; lower = better)")
     ax.legend(loc="lower right", fontsize=7)
@@ -170,7 +171,7 @@ def bias_variance(ctx):
         mean_p = P.mean(axis=0)
         bias2 = float(np.mean((yte - mean_p) ** 2))
         var = float(np.mean(np.var(P, axis=0)))
-        tot = float(np.mean((yte[:, None] - P) ** 2))
+        tot = float(np.mean((yte[None, :] - P) ** 2))
         bias2s.append(bias2); vars_.append(var); tots.append(tot)
     ctx.ax.plot(sizes, bias2s, "o-", label="bias²")
     ctx.ax.plot(sizes, vars_, "s-", label="variance")

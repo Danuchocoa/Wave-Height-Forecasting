@@ -110,7 +110,11 @@ def outliers_iforest(ctx):
     from sklearn.ensemble import IsolationForest
     raw = da.load_raw(ctx.cfg)
     cols = ["WHTH", "WWSH", "SWSH", "WPPE", "WPTH", "WMSH", "WHTE"]
-    X = raw[cols].dropna().sample(min(20000, len(raw.dropna())), random_state=42)
+    X = raw[cols].dropna()
+    if len(X) == 0:
+        ctx.ax.text(0.5, 0.5, "no complete rows across the wave block", ha="center")
+        return
+    X = X.sample(min(20000, len(X)), random_state=42)
     scores = IsolationForest(n_estimators=100, random_state=42,
                              contamination=0.05, n_jobs=-1).fit_predict(X)
     ok = X[scores == 1]

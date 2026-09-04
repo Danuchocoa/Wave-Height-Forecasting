@@ -19,7 +19,7 @@ SECTION_TITLES = {
     "04_evaluation": ("04_evaluation", "Model Evaluation"),
     "05_comparison": ("05_comparison", "Model Comparison and Benchmarking"),
     "06_explainability": ("06_explainability", "Explainability and Interpretability"),
-    "07_hpc": ("07_hpc", "HPC Performance and Profiling"),
+    "07_hpc": ("07_hpc", "Compute Performance and Profiling"),
     "08_hyperparameters": ("08_hyperparameters", "Hyperparameter Analysis"),
     "09_summary": ("09_summary", "Summary and Discussion"),
 }

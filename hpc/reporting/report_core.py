@@ -192,7 +192,16 @@ def run_all(cfg, selected_categories=None, force=False):
     if not jobs:
         return results, failed
 
-    with ProcessPoolExecutor(max_workers=cfg.jobs) as pool:
+    # Spawn context: on Linux the default fork start method makes the workers
+    # fail with "Cannot re-initialize CUDA in forked subprocess" when this
+    # process has already touched CUDA (e.g. via bitsandbytes imported through
+    # run_pipeline). Spawn is safe on both Colab and HPC.
+    try:
+        import multiprocessing as mp
+        pool = mp.get_context("spawn").ProcessPoolExecutor(max_workers=cfg.jobs)
+    except Exception:
+        pool = ProcessPoolExecutor(max_workers=cfg.jobs)
+    with pool:
         futs = [pool.submit(_render_one, j) for j in jobs]
         for fut in as_completed(futs):
             try:

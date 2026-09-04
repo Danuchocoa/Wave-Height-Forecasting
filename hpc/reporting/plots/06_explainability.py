@@ -62,8 +62,8 @@ def pdp(ctx):
                                scoring="neg_mean_squared_error")
     top = [feat_cols[i] for i in np.argsort(r.importances_mean)[::-1][:6]]
     fig, axes = plt.subplots(2, 3, figsize=(14, 7))
-    PartialDependenceDisplay.from_estimator(model, X, top, ax=axes,
-                                            grid_resolution=30)
+    PartialDependenceDisplay.from_estimator(model, X, top, feature_names=feat_cols,
+                                            ax=axes, grid_resolution=30)
     fig.tight_layout()
     ctx.fig = fig
     ctx.ax = axes[0, 0]
@@ -78,7 +78,8 @@ def ice(ctx):
                                scoring="neg_mean_squared_error")
     top = [feat_cols[i] for i in np.argsort(r.importances_mean)[::-1][:3]]
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    PartialDependenceDisplay.from_estimator(model, X, top, ax=axes, kind="both",
+    PartialDependenceDisplay.from_estimator(model, X, top, feature_names=feat_cols,
+                                            ax=axes, kind="both",
                                             grid_resolution=25, subsample=300)
     fig.tight_layout()
     ctx.fig = fig
@@ -97,9 +98,10 @@ def oat_tornado(ctx):
             x = mu.copy()
             x[i] += sign * sd[i]
             rows.append({"feature": c, "delta": float(model.predict(x[None, :])[0] - base)})
-    d = pd.DataFrame(rows).groupby("feature")["delta"].agg(
-        lo="min", hi="max").reindex(
-        d.groupby("feature")["delta"].apply(lambda s: s.abs().max()).sort_values().index)
+    d = pd.DataFrame(rows)
+    order = d.groupby("feature")["delta"].apply(
+        lambda s: s.abs().max()).sort_values().index
+    d = d.groupby("feature")["delta"].agg(lo="min", hi="max").reindex(order)
     ypos = np.arange(len(d))
     ctx.ax.barh(ypos, d["hi"] - d["lo"], left=d["lo"], color="#1f77b4", alpha=0.8)
     ctx.ax.axvline(0, color="k", linewidth=0.8)

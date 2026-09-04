@@ -11,6 +11,10 @@ import data_access as da   # noqa: E402
 
 MODEL_COLORS = {"Persistence": "#7f7f7f", "FastPatchTransformer": "#1f77b4",
                 "GradientBoosting": "#2ca02c", "Llama-3.1-8B+LoRA": "#d62728"}
+# Short config keys (data.model_prediction_files) -> color
+SHORT_COLORS = {"gbr": MODEL_COLORS["GradientBoosting"],
+                "fpt": MODEL_COLORS["FastPatchTransformer"],
+                "llama": MODEL_COLORS["Llama-3.1-8B+LoRA"]}
 MOORING_PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
                    "#9467bd", "#8c564b", "#e377c2"]
 

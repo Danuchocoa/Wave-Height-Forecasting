@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report_core import figure            # noqa: E402
 import data_access as da                  # noqa: E402
-from _common import MODEL_COLORS, model_name_short, phys_boundaries, bootstrap_ci  # noqa: E402
+from _common import (MODEL_COLORS, SHORT_COLORS, model_name_short,
+                     phys_boundaries, bootstrap_ci)  # noqa: E402
 
 
 def _preds(ctx, model):
@@ -84,7 +85,7 @@ def residuals(ctx):
         s = p.sample(min(12000, len(p)), random_state=42)
         res = s["WHTH_actual"] - s["WHTH_pred_corrected"]
         ax.scatter(s["WHTH_pred_corrected"], res, s=2, alpha=0.3,
-                   c=MODEL_COLORS[m])
+                   c=SHORT_COLORS[m])
         ax.axhline(0, color="k", linewidth=0.8)
         ax.set_xlabel("predicted (m)"); ax.set_ylabel("residual (m)")
         ax.set_title(model_name_short(m))
@@ -102,7 +103,7 @@ def resid_dist(ctx):
             continue
         res = p["WHTH_actual"] - p["WHTH_pred_corrected"]
         sns.kdeplot(res, ax=ctx.ax, label=model_name_short(m),
-                    color=MODEL_COLORS[m])
+                    color=SHORT_COLORS[m])
     ctx.ax.axvline(0, color="k", linewidth=0.8)
     ctx.ax.set_xlabel("residual (m)"); ctx.ax.set_title("Residual distributions")
     ctx.ax.legend()
@@ -356,6 +357,21 @@ def horizon_stability(ctx):
 def spatial_map(ctx):
     p = _preds(ctx, "gbr")
     if p is None:
+        return
+    if "LATITUDE" not in p.columns or "LONGITUDE" not in p.columns:
+        # Train-mode prediction CSVs carry the station label but not the
+        # coordinates — join them from the pipeline view (mooring -> coords).
+        _df, _s, feats_df, _fc, _w, _b = da.load_pipeline_view(ctx.cfg)
+        if "station_label" not in feats_df.columns:
+            ctx.ax.text(0.5, 0.5, "no coordinates available", ha="center")
+            return
+        coords = feats_df.groupby("station_label").agg(
+            lat=("LATITUDE", "first"), lon=("LONGITUDE", "first"))
+        p = p.join(coords, on="station").rename(columns={"lat": "LATITUDE",
+                                                         "lon": "LONGITUDE"})
+    if p[["LATITUDE", "LONGITUDE"]].isna().all().all():
+        ctx.ax.text(0.5, 0.5, "station labels do not match any mooring coordinates",
+                    ha="center")
         return
     g = p.groupby("station").apply(
         lambda s: pd.Series({"lat": s["LATITUDE"].iloc[0], "lon": s["LONGITUDE"].iloc[0],

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report_core import figure            # noqa: E402
 from profiler import load_profile         # noqa: E402
+import data_access as da                  # noqa: E402
 
 
 def _log_path(ctx):
@@ -138,6 +139,10 @@ def weak_scaling(ctx):
                            "WPTE": 4.0 + whth * 0.3, "WPDI": 135.0,
                            "WWPD": 135.0, "SWPD": 135.0, "DEPTH": 28.0,
                            "LATITUDE": -19.3, "LONGITUDE": 147.62}).set_index("TIME")
+        # engineer_features groups by the mooring keys assigned by
+        # load_and_impute — provide them for the synthetic frame.
+        df["station_key"] = "synth"
+        df["station_label"] = "synth"
         t0 = time.time()
         feats, cols, _, blocks = engineer_features(df, Logger())
         dt = time.time() - t0
