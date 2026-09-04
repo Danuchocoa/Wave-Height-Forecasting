@@ -1,0 +1,63 @@
+# =============================================================================
+# report_config_colab.yaml — Colab configuration for the reporting system.
+# Colab adaptation of config/report_config_hpc.yaml (Bunya version).
+#
+# Used by the notebook's REPORT cell:
+#   python -m hpc.reporting.generate_report \
+#       --config /content/imos/config/report_config_colab.yaml \
+#       --no-experiment --jobs 6
+#
+# Paths use $SCRATCH_IMOS (= /content/drive/MyDrive/IMOS, set in the notebook's
+# environment cell) and are expanded by the reporting system at load time.
+# The experiment is NOT re-run here: the TRAIN cell trains the full pipeline
+# first (--model all, 80 epochs, whole dataset), and this config reads its
+# results.json / predictions_*.csv / checkpoints.
+# =============================================================================
+
+data:
+  csv: "/content/imos/cleaned_data_merged.csv"   # local copy (fast reads)
+  results_dir: "$SCRATCH_IMOS/outputs"
+  checkpoint_dir: "$SCRATCH_IMOS/checkpoints"
+  model_prediction_files:
+    fpt: "predictions_FastPatchTransformer.csv"
+    gbr: "predictions_GradientBoosting.csv"
+    llama: "predictions_Llama-3.1-8B+LoRA.csv"
+
+experiment:
+  auto_run: false            # the TRAIN cell has already trained on the FULL dataset
+
+output:
+  root: "$SCRATCH_IMOS/reports"
+  dpi: 300
+  max_points_per_line: 4000
+  max_scatter_points: 15000
+
+categories:
+  "01_data": true
+  "02_preprocessing": true
+  "03_training": true
+  "04_evaluation": true
+  "05_comparison": true
+  "06_explainability": true
+  "07_hpc": true
+  "08_hyperparameters": true
+  "09_summary": true
+  diagrams: true
+
+execution:
+  jobs: 6                    # Colab ~12 vCPUs; workers nest GBR n_jobs=-1
+  fail_fast: false
+  cache: true
+
+style:
+  palette: "tab10"
+  context: "paper"
+  font: "DejaVu Sans"
+  seed: 42
+
+auto_discovery:
+  enabled: true
+  vif_threshold: 10.0
+  drift_bins: 10
+  adf_pvalue: 0.05
+  high_d_features: 20

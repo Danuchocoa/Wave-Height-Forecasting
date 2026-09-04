@@ -44,3 +44,8 @@ Thumbs.db
 # Virtual envs
 .venv/
 venv/
+
+# Colab notebook build artifacts
+dist/
+scripts/.colab_token
+build/

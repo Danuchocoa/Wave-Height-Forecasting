@@ -177,6 +177,33 @@ Before submitting on the HPC, set your HuggingFace token (never commit it):
 export HF_TOKEN=hf_xxxx
 ```
 
+## Colab Notebook (full pipeline on Google Colab)
+
+`IMOS_pipeline_colab.ipynb` (repo root) is a self-contained build of the whole
+pipeline for Google Colab — the complete `hpc/` system (training, pre-flight
+ladder, reporting) embedded verbatim. It reads `MyDrive/cleaned_data_merged.csv`
+and writes everything to `MyDrive/IMOS/`.
+
+```bash
+# (Re)build the notebook from the repo (single source of truth):
+pip install nbformat
+python scripts/build_colab_notebook.py                # placeholder-token build (committed)
+python scripts/build_colab_notebook.py --personal     # personal build with the real HF token -> dist/
+```
+
+Upload the notebook to Colab, select **Runtime → Change runtime type → A100 GPU**
+(Pro+), and **Run all**. The cells mirror the slurm job stages: env bootstrap →
+pre-flight ladder (env_check / smoke_test / extended_test — Colab-adapted
+copies in `scripts/colab/`) → `--model all --epochs 80 --batch_size 128
+--llama_batch_size 4` → GBR predict → research report. If a session dies,
+re-running resumes from the atomic checkpoints on Drive (FPT epoch-level,
+Llama best-level; GBR re-runs its search).
+
+> The committed notebook contains a token placeholder (cell 4 warns); the
+> `--personal` build bakes the real HF token into `dist/` (git-ignored) per
+> the owner's instruction that the token lives directly in the code. Do not
+> share the personal build.
+
 ## Data Access
 
 Raw and cleaned IMOS data files (up to 65 MB) are **not** stored in this repository

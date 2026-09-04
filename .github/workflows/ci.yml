@@ -59,3 +59,114 @@ jobs:
           EOF
           python scripts/export_for_hpc.py --skip-merge
           test -f cleaned_data_merged.csv
+
+  # Colab notebook gate: builds IMOS_pipeline_colab.ipynb from the repo,
+  # validates structure/syntax, and runs the Colab-adapted pre-flight ladder
+  # plus a GBR mini-run + report dry-run on synthetic data (GitHub runner —
+  # never on the owner's PC).
+  build-notebook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nbformat pyyaml psutil networkx Pillow joblib
+
+      - name: Build the Colab notebook (placeholder token)
+        run: python scripts/build_colab_notebook.py --emit-tree build/colab_tree
+
+      - name: Validate notebook structure + syntax
+        run: |
+          python - <<'EOF'
+          import nbformat
+          nb = nbformat.read("IMOS_pipeline_colab.ipynb", as_version=4)
+          nbformat.validate(nb)
+          for i, c in enumerate(nb.cells):
+              if c.cell_type == "code":
+                  src = c.source
+                  if src.startswith("%%writefile"):
+                      target = src.split("\n", 1)[0].split(" ", 1)[1]
+                      if target.endswith(".py"):
+                          compile(src.split("\n", 1)[1], "cell%d" % i, "exec")
+                  else:
+                      compile(src, "cell%d" % i, "exec")
+          print("notebook OK:", len(nb.cells), "cells")
+          EOF
+
+      - name: Colab pre-flight ladder on synthetic data (CPU)
+        run: |
+          python - <<'EOF'
+          import numpy as np, pandas as pd
+          np.random.seed(42)
+          rows = []
+          for lat, lon, depth, base in [(-19.30,147.62,28.0,2.5),(-20.50,148.10,40.0,3.2),(-18.10,146.70,60.0,1.8)]:
+              t = pd.date_range("2025-01-01", periods=730, freq="2h")
+              whth = np.maximum(0.05, base*(1+0.8*np.sin(np.arange(730)/3)) + np.random.exponential(0.5,730))
+              for i, ts in enumerate(t):
+                  rows.append({"TIME": ts, "WHTH": whth[i], "WHTE": whth[i]*1.02, "WMSH": whth[i]*0.31,
+                               "WWSH": whth[i]*0.75, "SWSH": whth[i]*0.12, "WPPE": 4.5+whth[i]*0.4,
+                               "WWPP": 4.5+whth[i]*0.38, "SWPP": 4.5+whth[i]*0.34, "WPTH": 4.0+whth[i]*0.3,
+                               "WPMH": 5.0+whth[i]*0.5, "WPTE": 4.0+whth[i]*0.3, "WPDI": 135.0,
+                               "WWPD": 135.0, "SWPD": 135.0, "DEPTH": depth,
+                               "LATITUDE": lat, "LONGITUDE": lon})
+          pd.DataFrame(rows).to_csv("build/colab_tree/cleaned_data_merged.csv", index=False)
+          print("synthetic CSV written")
+          EOF
+          export IMOS_SCRATCH=$PWD/build/colab_tree
+          export SCRATCH_IMOS=$PWD/build/fake_drive/IMOS
+          mkdir -p $SCRATCH_IMOS/outputs $SCRATCH_IMOS/checkpoints
+          python build/colab_tree/hpc/scripts/env_check_colab.py
+          python build/colab_tree/hpc/scripts/smoke_test_colab.py
+          python build/colab_tree/hpc/scripts/extended_test_colab.py
+
+      - name: GBR mini-run + report dry-run (synthetic data)
+        run: |
+          export IMOS_SCRATCH=$PWD/build/colab_tree
+          export SCRATCH_IMOS=$PWD/build/fake_drive/IMOS
+          cat > build/colab_tree/config/ci_report_config.yaml <<'EOF'
+          data:
+            csv: "$GITHUB_WORKSPACE/build/colab_tree/cleaned_data_merged.csv"
+            results_dir: "$SCRATCH_IMOS/outputs"
+            checkpoint_dir: "$SCRATCH_IMOS/checkpoints"
+          output:
+            root: "$SCRATCH_IMOS/reports"
+            dpi: 150
+          categories:
+            "01_data": true
+            "02_preprocessing": true
+            "03_training": true
+            "04_evaluation": true
+            "05_comparison": true
+            "06_explainability": true
+            "07_hpc": true
+            "08_hyperparameters": true
+            "09_summary": true
+            diagrams: true
+          execution:
+            jobs: 2
+            fail_fast: false
+            cache: false
+          style:
+            palette: "tab10"
+            context: "paper"
+            font: "DejaVu Sans"
+            seed: 42
+          auto_discovery:
+            enabled: false
+          EOF
+          python build/colab_tree/hpc/src/run_pipeline.py \
+            --input build/colab_tree/cleaned_data_merged.csv \
+            --output $SCRATCH_IMOS/outputs \
+            --checkpoint_dir $SCRATCH_IMOS/checkpoints \
+            --model gbr --epochs 3 --batch_size 64
+          cd build/colab_tree && python -m hpc.reporting.generate_report \
+            --config config/ci_report_config.yaml --no-experiment --jobs 2
