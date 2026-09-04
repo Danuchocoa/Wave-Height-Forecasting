@@ -15,8 +15,9 @@
 #   9. Generate final report
 #
 # Bunya HPC resources:
-#   GPU: 1x NVIDIA H100 MIG slice (4g.40gb — the paper's benchmark regime;
-#        whole-GPU H100s are fully allocated, MIG slices schedule immediately)
+#   GPU: 1x NVIDIA A100 (80 GB) on bun068 — the only gpu_cuda node not under a
+#        maintenance hold (all H100 / MIG / L40s nodes are MIXED+PLANNED and
+#        refuse new jobs during maintenance windows)
 #   CPU: 16 cores
 #   RAM: 100 GB
 #   Time: 4 days
@@ -29,7 +30,7 @@
 
 #SBATCH --partition=gpu_cuda
 #SBATCH --qos=gpu
-#SBATCH --gres=gpu:nvidia_h100_80gb_pcie_4g.40gb:1
+#SBATCH --gres=gpu:a100:1
 
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -72,7 +73,7 @@ echo "SLURM RESOURCE CONFIGURATION"
 echo "----------------------------------------------------------------------"
 echo "CPUs          : ${SLURM_CPUS_PER_TASK:-N/A}"
 echo "Memory        : 100G"
-echo "GPU           : NVIDIA H100 MIG 4g.40gb x1"
+echo "GPU           : NVIDIA A100 80GB x1"
 echo "Time limit    : 4 days"
 echo "======================================================================"
 
@@ -526,7 +527,7 @@ echo "Node          : ${SLURMD_NODENAME:-N/A}"
 echo "Account       : a_jcu_hpc"
 echo "Partition     : gpu_cuda"
 echo "QoS           : gpu"
-echo "GPU           : H100 MIG 4g.40gb x1"
+echo "GPU           : A100 80GB x1"
 echo "CPU           : 16"
 echo "Memory        : 100G"
 echo "Time limit    : 4 days"

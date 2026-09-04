@@ -75,11 +75,13 @@ when present (fallback: the explicit package list inside `setup_conda.sh`).
 Open `scripts/run_job.slurm` and replace:
 - `CHANGE_ME` with your account string (e.g., `a_uqjdoe1`)
 - Uncomment `--mail-type`/`--mail-user` to get failure notifications
-- The pipeline is **single-GPU** — the final job requests an H100 MIG slice
-  (`--gres=gpu:nvidia_h100_80gb_pcie_4g.40gb:1`, the paper's benchmark regime).
-  Whole-GPU H100s are usually fully allocated on Bunya, so a `gpu:h100:1`
-  request queues on `Priority` for days — do NOT change it back. MIG slices
-  (bun071) schedule within minutes.
+- The pipeline is **single-GPU** — the final job requests a whole A100
+  (`--gres=gpu:a100:1`) on bun068, currently the only gpu_cuda node NOT under
+  a maintenance hold. During maintenance windows Bunya's other GPU nodes show
+  `MIXED+PLANNED` and refuse new jobs (`Reason=Priority` even when a slice is
+  free) — if the job pends, check `scontrol show node bun068 | grep State`;
+  if bun068's A100s are busy, wait or email rcc-support@uq.edu.au for the
+  maintenance window.
 - For the single-mooring regime, add `--station "-19.3 147.62 28"` to the srun line.
 - The job is safe to requeue (`--requeue` is set): checkpoints are atomic and
   training resumes from `fpt_epoch.pt` / `pllama_best.pt`.

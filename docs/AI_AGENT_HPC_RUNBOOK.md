@@ -114,8 +114,8 @@ What the job does, in order (it stops on ANY failure — `set -euo pipefail`):
 5. predict mode (GBR) → `outputs/predictions.csv`,
 6. report generation → `reports/` (figures, LaTeX, catalog).
 
-Walltime is 7 days (the QoS allows 1 week); the job requeues on preemption and
-training resumes from atomic checkpoints.
+Walltime is 4 days (the gpu QoS allows up to 7); the job requeues on preemption
+and training resumes from atomic checkpoints.
 
 ## 6. Monitor
 
@@ -157,7 +157,7 @@ compile locally per `reports_export/COMPILE_LOCALLY.md` (pdflatex twice).
 
 | Symptom | Cause / fix |
 |---|---|
-| Job pending forever (`PD`) | Wrong `--account` (must start `a_` — `groups | grep '^a_'`), or QoS limit. Try `--qos=debug` for a 1h test job. |
+| Job pending forever (`PD`) | Wrong `--account` (must start `a_` — `groups | grep '^a_'`), QoS limit, or a **maintenance hold**: if GPU nodes show `MIXED+PLANNED` (`scontrol show node bun068 | grep State`), new jobs are refused until the window closes — wait, or email rcc-support@uq.edu.au for the end time. Try `--qos=debug` for a 1h test job. |
 | `conda: command not found` in a manual shell | `module load miniforge/26.1.0-0 && source $ROOTMINIFORGE/etc/profile.d/conda.sh` first. The slurm job does this itself. |
 | `deepseek_env` missing in manual checks | Run `bash scripts/setup_conda.sh` inside a salloc (or just submit the final job — it builds the env automatically). |
 | HF token `[FAIL]` | Llama is skipped by the pipeline; FPT/GBR still train. Rotate the token at huggingface.co and update the slurm file. |
