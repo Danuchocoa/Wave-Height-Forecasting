@@ -279,6 +279,10 @@ CELL_TRAIN_DOC = """### [14] TRAIN — what to expect
 - **Failures are shown:** if a model produces no results, the last 50 lines of
   `outputs/pipeline.log` (Drive) are printed and the cell raises — fix the
   cause (usually the HF token/gated-model access) and re-run; nothing re-trains.
+- **Finish now:** set `FINISH_NOW = True` to STOP training and evaluate the
+  current best checkpoint on the test set immediately (caps `EPOCHS` at the
+  best epoch in `pllama_best.pt`, so the training loop runs zero iterations —
+  only the base-model download + test evaluation run).
 - **Session limits:** a RUNNING cell keeps the VM alive — closing the browser
   tab does not stop it. The ~90-min idle limit applies only BETWEEN cells.
   Colab sessions cap at ~12–24 h, so an 80-epoch Llama run can span several
@@ -308,6 +312,10 @@ EPOCHS = 80             # paper regime: 80. Lower to cap a long Llama run so it
                         # finishes within one Colab session (resume continues
                         # from the best checkpoint; early stopping may trigger
                         # before this cap anyway).
+FINISH_NOW = True       # True: STOP training and evaluate the current best
+                        # checkpoint on the test set right now (caps EPOCHS at
+                        # the best epoch stored in pllama_best.pt, so the loop
+                        # runs zero iterations and the pipeline just evaluates).
 
 SRC       = "/content/imos"
 OUT       = "/content/drive/MyDrive/IMOS/outputs"
@@ -344,6 +352,24 @@ def _merge_results(res, new):
         json.dump(merged, f, indent=2)
     return merged
 
+
+if FINISH_NOW and "llama" in (["fpt", "gbr", "llama"] if MODELS == "all" else [MODELS]):
+    import torch as _t
+    _ck = CKPT + "/pllama_best.pt"
+    if os.path.isfile(_ck):
+        try:
+            _c = _t.load(_ck, map_location="cpu", weights_only=True)
+            if isinstance(_c, dict) and "epoch" in _c:
+                EPOCHS = int(_c["epoch"])   # resume starts at epoch+1 -> empty loop
+                print("FINISH_NOW: capping EPOCHS at the current best epoch (%d) — "
+                      "no further training, evaluating this checkpoint on the "
+                      "test set." % (EPOCHS + 1))
+        except Exception as _e:
+            print("FINISH_NOW: could not read pllama_best.pt (%s) — training "
+                  "normally with EPOCHS = %d" % (str(_e)[:120], EPOCHS))
+    else:
+        print("FINISH_NOW: no pllama_best.pt yet — training normally with "
+              "EPOCHS = %d" % EPOCHS)
 
 wanted = ["fpt", "gbr", "llama"] if MODELS == "all" else [MODELS]
 res = _read_results()
