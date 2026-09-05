@@ -195,25 +195,33 @@ def run_all(cfg, selected_categories=None, force=False):
     # Spawn context: on Linux the default fork start method makes the workers
     # fail with "Cannot re-initialize CUDA in forked subprocess" when this
     # process has already touched CUDA (e.g. via bitsandbytes imported through
-    # run_pipeline). Spawn is safe on both Colab and HPC.
+    # run_pipeline). If the spawn context is unavailable, run SERIALLY in this
+    # process — never fall back to fork.
     try:
         import multiprocessing as mp
         pool = mp.get_context("spawn").ProcessPoolExecutor(max_workers=cfg.jobs)
+        with pool:
+            futs = [pool.submit(_render_one, j) for j in jobs]
+            for fut in as_completed(futs):
+                try:
+                    r = fut.result()
+                except Exception as e:
+                    r = {"key": "?", "status": "failed", "error": str(e), "trace": ""}
+                results.append(r)
+                if r["status"] == "failed":
+                    failed.append(r)
+                    if cfg.fail_fast:
+                        for f in futs:
+                            f.cancel()
+                        break
     except Exception:
-        pool = ProcessPoolExecutor(max_workers=cfg.jobs)
-    with pool:
-        futs = [pool.submit(_render_one, j) for j in jobs]
-        for fut in as_completed(futs):
-            try:
-                r = fut.result()
-            except Exception as e:
-                r = {"key": "?", "status": "failed", "error": str(e), "trace": ""}
+        print("REPORT: parallel pool unavailable — running figures serially (no fork)")
+        for j in jobs:
+            r = _render_one(j)
             results.append(r)
             if r["status"] == "failed":
                 failed.append(r)
                 if cfg.fail_fast:
-                    for f in futs:
-                        f.cancel()
                     break
 
     results.sort(key=lambda r: r["key"])

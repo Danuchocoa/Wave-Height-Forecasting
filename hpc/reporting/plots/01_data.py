@@ -202,6 +202,8 @@ def drift_psi(ctx):
     rows = []
     for lab, g in raw.groupby([raw["LATITUDE"].round(2), raw["LONGITUDE"].round(2)]):
         g = g.dropna(subset=["WHTH"]).sort_index()
+        if len(g) == 0:
+            continue   # moorings with zero WHTH records (empty group breaks year min/max)
         for yr in range(int(g.index.year.min()), int(g.index.year.max()) + 1):
             a, b = g[g.index.year == yr]["WHTH"], g[g.index.year == yr + 1]["WHTH"]
             if len(a) < 100 or len(b) < 100:

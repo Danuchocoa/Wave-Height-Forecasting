@@ -41,7 +41,10 @@ def leaderboard(ctx):
     for key, p in ps.items():
         err = (p["WHTH_actual"] - p["WHTH_pred_corrected"]).to_numpy()
         sq = err ** 2
-        lo, hi = bootstrap_ci(np.sqrt(sq))
+        # Bootstrap the MEAN SQUARED ERROR, then take sqrt: the CI bounds then
+        # always bracket the RMSE (never negative yerr).
+        lo_mse, hi_mse = bootstrap_ci(sq)
+        lo, hi = float(np.sqrt(max(lo_mse, 0.0))), float(np.sqrt(hi_mse))
         names.append(model_name_short(key))
         rmses.append(np.sqrt(sq.mean()))
         lows.append(lo); highs.append(hi)
