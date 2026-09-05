@@ -205,6 +205,12 @@ Llama best-level; GBR re-runs its search).
 > the owner's instruction that the token lives directly in the code. Do not
 > share the personal build.
 
+`IMOS_eval_colab.ipynb` is the evaluation-only companion (built by
+`scripts/build_eval_notebook.py`): it reads the Drive artifacts and computes
+R² / RMSE / MAE / bias / tolerance-accuracy for every trained model — no
+training, CPU-only, and safe to run in a second tab while the main notebook
+is still training Llama.
+
 ## Data Access
 
 Raw and cleaned IMOS data files (up to 65 MB) are **not** stored in this repository
