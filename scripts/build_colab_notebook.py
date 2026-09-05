@@ -280,7 +280,13 @@ CELL_TRAIN_DOC = """### [14] TRAIN — what to expect
   `outputs/pipeline.log` (Drive) are printed and the cell raises — fix the
   cause (usually the HF token/gated-model access) and re-run; nothing re-trains.
 - **Session limits:** a RUNNING cell keeps the VM alive — closing the browser
-  tab does not stop it. The ~90-min idle limit applies only BETWEEN cells."""
+  tab does not stop it. The ~90-min idle limit applies only BETWEEN cells.
+  Colab sessions cap at ~12–24 h, so an 80-epoch Llama run can span several
+  sessions: re-run this cell each time and it continues from the best
+  checkpoint (skipping everything already trained). To fit the remaining
+  epochs into ONE session, set `EPOCHS` lower (e.g. 50) before re-running.
+  If the runtime dies, use Runtime -> Disconnect and delete runtime — the
+  "Reconnecting" spinner never recovers on its own."""
 
 CELL_TRAIN = """# ----------------------------------------------------------------------------
 # [14] TRAIN — slurm stage-5 parity:
@@ -298,6 +304,10 @@ import os, shutil, subprocess, sys, time, json
 
 MODELS = "all"          # knob: "all" | "fpt" | "gbr" | "llama"   (all = full paper run)
 RETRAIN = []            # e.g. ["gbr"] to force re-training despite existing results
+EPOCHS = 80             # paper regime: 80. Lower to cap a long Llama run so it
+                        # finishes within one Colab session (resume continues
+                        # from the best checkpoint; early stopping may trigger
+                        # before this cap anyway).
 
 SRC       = "/content/imos"
 OUT       = "/content/drive/MyDrive/IMOS/outputs"
@@ -358,7 +368,7 @@ try:
              "--output",           OUT,
              "--checkpoint_dir",   CKPT,
              "--model",            m,
-             "--epochs",           "80",
+             "--epochs",           str(EPOCHS),
              "--batch_size",       "128",
              "--llama_batch_size", "4"],
             cwd=SRC, check=True)
