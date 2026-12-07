@@ -53,7 +53,7 @@ scripts/                 preprocessing toolchain and the HPC adapter
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-# Full pipeline on synthetic data, CPU only, no downloads (~3 min)
+# Local pipeline test: synthetic data, CPU only, no model downloads (~1 min)
 python hpc/scripts/Pipeline_libraries_test.py
 ```
 
@@ -153,6 +153,10 @@ contract before anything is trained.
 
 Research code, actively evolving. The CI gate compiles every module and runs the full
 pipeline on synthetic data; it does not download model weights.
+
+The classical baselines (gradient boosting and the from-scratch patch transformer, FPT)
+were run in an earlier phase of the study and are reported in the manuscript; this tree
+ships the foundation-model trainers, the persistence baseline and the physics layer.
 
 ## Contact
 

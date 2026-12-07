@@ -69,7 +69,12 @@ train(spec, data, device, recorder, log) -> dict | None
 |---|---|---|
 | `decoder_llm` | `models/decoder_llm.py` | patch projection -> frozen quantized backbone (`inputs_embeds`) -> mean pool -> head; `lora: true/false` selects LoRA or a frozen-backbone run |
 | `timesfm`, `chronos`, `moirai` | `models/timesfm_model.py`, `chronos_model.py`, `moirai_model.py` | zero-shot / fine-tuned time-series foundation models |
-| PFT reference | `models/patch_regressor.py` | the patch encoder used by `FastPatchTransformer` and the unit tests |
+| Patch encoder | `models/patch_regressor.py` | the patch projection and head shared with `decoder_llm`; the local test drives it with a stand-in encoder |
+
+Persistence is computed by `run_pipeline.py` as the no-learning reference. Gradient
+boosting and the from-scratch patch transformer (FPT) were run in an earlier phase of
+the study, before the trainers were split into this package; their numbers are in the
+manuscript, not reproducible from this tree.
 
 `training_logger.py` gives every run a `RunRecorder`: `run.json` (status, hardware,
 config), `results.json` (metrics), `epochs.jsonl` (one line per epoch), atomic
