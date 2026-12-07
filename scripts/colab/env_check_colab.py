@@ -126,7 +126,7 @@ try:
     from run_pipeline import (
         FEATURE_BASE, DIR_VARS, LAGS, SEQ_LEN, PATCH_SIZE, BUFFER,
         load_and_impute, engineer_features, physics_correct,
-        SeqDataset, FastPatchTransformer,
+        SeqDataset,
     )
     print(f"      [OK] All pipeline symbols imported")
     print(f"      Config: SEQ_LEN={SEQ_LEN} PATCH={PATCH_SIZE} FEATURES={len(FEATURE_BASE)}")
