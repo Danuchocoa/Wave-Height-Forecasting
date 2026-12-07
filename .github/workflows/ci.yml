@@ -1,7 +1,6 @@
-# CI gate for the HPC pipeline (O1): runs the local pipeline test
-# (hpc/scripts/Pipeline_libraries_test.py) on synthetic 3-mooring data —
-# real load_and_impute / engineer_features / train_fpt / train_gbr /
-# predict-flow, CPU only, no HF packages.
+# CI gate for the pipeline: runs hpc/scripts/Pipeline_libraries_test.py on
+# synthetic 3-mooring data — real load_and_impute / engineer_features /
+# windowing / training loop / recorder / physics layer, CPU only, no HF packages.
 name: pipeline-ci
 
 on:
