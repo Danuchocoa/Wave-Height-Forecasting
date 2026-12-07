@@ -3,7 +3,7 @@
 **Patch-Llama** forecasts significant wave height ($H_{1/3}$) from fragmented IMOS buoy
 archives by adapting a *frozen, 4-bit quantized* Llama-3.1-8B with a patch embedding and
 LoRA, then projecting every forecast onto a physically feasible set (non-negativity,
-Steepness, depth-breaking, temporal smoothness). It is compared against a persistence
+steepness, depth-breaking, temporal smoothness). It is compared against a persistence
 baseline, gradient boosting, a from-scratch patch transformer, and three further
 pretrained backbones (Qwen3-8B, Gemma-3-4B, Ministral-3-8B) in frozen and LoRA-adapted
 configurations.
@@ -80,7 +80,7 @@ python hpc/src/run_experiments.py --config config/experiments_local_5090.yaml
 
 The driver prepares the data bundle once (`outputs/runs/_shared/`), pre-downloads the
 weights, then trains run after run by priority. Every run writes
-`outputs/runs/{model}/{hp}/` (`run.json`, `results.json`, `epochs.jsonl`, best and last
+`outputs/runs/{model}/{hp}/` (`run.json`, `results.json`, `epochs.jsonl`, `best.pt` and per-epoch
 checkpoints), so an interrupted run resumes from its last completed epoch. The larger
 exploratory sweep (6 families x 3 hyperparameter settings) lives in
 `config/experiments.yaml`.

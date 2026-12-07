@@ -78,7 +78,7 @@ manuscript, not reproducible from this tree.
 
 `training_logger.py` gives every run a `RunRecorder`: `run.json` (status, hardware,
 config), `results.json` (metrics), `epochs.jsonl` (one line per epoch), atomic
-checkpoints (`best.pt`, `last.pt`) and `test_predictions.csv` (raw and corrected).
+checkpoints (`best.pt`, `epoch_{e}.pt`) and `test_predictions.csv` (raw and corrected).
 A run counts as complete only when `run.json` says `completed` and `results.json`
 exists, so the driver can resume after any interruption.
 
