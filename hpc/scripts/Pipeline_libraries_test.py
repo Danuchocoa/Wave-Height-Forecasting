@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Pipeline_libraries_test.py — LOCAL smoke test of the real pipeline on
-synthetic data (CPU only, no HF/GPU). Exercises the actual train path
-(train_fpt / train_gbr), checkpoint artifacts, physics correction and the
-predict-mode data flow. This is the CI/local gate before Bunya.
+synthetic data (CPU only, no HF/GPU). Exercises the actual training path
+(TrainSession + PatchRegressor), RunRecorder persistence, checkpoint
+artifacts, physics correction and the experiment matrix parse. This is the
+CI/local gate before Bunya.
 
 Usage:  python Pipeline_libraries_test.py   (~2-4 min)
 """
@@ -19,9 +20,11 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 from run_pipeline import (
     SEQ_LEN, BUFFER, WINDOW_MAX_STEP_H,
     load_and_impute, engineer_features, valid_window_starts, build_te_meta,
-    train_fpt, train_gbr, physics_correct, _atomic_save, Logger,
-    FastPatchTransformer, SeqDataset,
+    physics_correct, _atomic_save, Logger,
+    SeqDataset,
 )
+from training_logger import RunRecorder, TrainSession
+from models.patch_regressor import PatchRegressor, FakeEncoder
 
 import joblib
 import torch
@@ -100,40 +103,66 @@ try:
     check(np.nanmax(steps) <= WINDOW_MAX_STEP_H,
           f"contiguity: max within-window step {np.nanmax(steps):.2f} h")
 
-    # ── 5. Train via the REAL trainers (tiny) ──
+    # ── 5. Real training loop: TrainSession + PatchRegressor (1 epoch, CPU) ──
     device = torch.device("cpu")
     te_starts_g = te + (s90+BUFFER)
     te_meta_win = build_te_meta(feats_df, whth_ref,
                                 te_starts_g + SEQ_LEN - 1, te_starts_g + SEQ_LEN)
-    row_pos = np.arange(s90+BUFFER, N)
-    te_meta_rows = build_te_meta(feats_df, whth_ref, row_pos, row_pos)
-    print("\n[5/6] train_fpt (3 epochs, real trainer)...")
-    rmse_fpt, r2_fpt, _hist, ps_fpt = train_fpt(
-        X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device,
-        tmpdir, LOG, te_meta_win, epochs=3, batch_size=64,
-        tr_starts=tr, va_starts=va, te_starts=te)
-    check(np.isfinite(rmse_fpt) and len(ps_fpt) > 0,
-          f"FPT RMSE={rmse_fpt:.4f} R2={r2_fpt:.4f}, per-station={len(ps_fpt)}")
-    check(os.path.exists(os.path.join(tmpdir, "fpt_best.pt")), "fpt_best.pt written (atomic)")
+    print("\n[5/6] TrainSession + PatchRegressor (1 epoch, real loop, CPU)...")
+    n_feat = X_train_s.shape[1]
+    model = PatchRegressor(FakeEncoder(hidden=64), n_feat, hidden=64).to(device)
+    train_ds = SeqDataset(X_train_s, y_train, valid=tr)
+    val_ds = SeqDataset(X_val_s, y_val, valid=va)
+    train_ldr = DataLoader(train_ds, 64, shuffle=True, drop_last=True)
+    val_ldr = DataLoader(val_ds, 64, shuffle=False)
+    optim = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max=2)
+    crit = torch.nn.MSELoss()
 
-    print("\n[6/6] train_gbr (real trainer; row-aligned meta)...")
-    # NOTE: train_gbr runs a fixed 15-iteration RandomizedSearchCV — acceptable
-    # on synthetic data (~30-60s CPU).
-    rmse_gbr, r2_gbr, ps_gbr = train_gbr(X_train_s, y_train, X_test_s, y_test,
-                                         feat_cols, tmpdir, LOG, te_meta_rows)
-    check(np.isfinite(rmse_gbr) and len(ps_gbr) > 0,
-          f"GBR RMSE={rmse_gbr:.4f} R2={r2_gbr:.4f}, per-station={len(ps_gbr)}")
-    check(os.path.exists(os.path.join(tmpdir, "gbr_model.pkl")), "gbr_model.pkl written")
+    run_dir = os.path.join(tmpdir, "runs", "patch", "hp0")
+    rec = RunRecorder(run_dir, "patch_hp0", LOG, checkpoint_keep=2)
+    rec.start({"model_key": "patch", "hp_key": "hp0", "model_id": "fake/fake",
+               "priority": 0, "lr": 1e-3, "batch_size": 64, "epochs_max": 2,
+               "epochs_min": 1, "weight_decay": 1e-4, "split": [0.8, 0.1, 0.1],
+               "buffer": 48, "seq_len": 48, "patch_size": 12, "seed": 42,
+               "hidden": 64, "n_feat": n_feat, "family": "patch"})
+    session = TrainSession(rec, LOG, device, deadline_fn=lambda: False)
+    session.set_val_meta(["t"] * len(val_ds), ["m"] * len(val_ds), n_feat)
+    session.run(model, train_ldr, val_ldr, optim, sched, crit,
+                epochs_max=2, epochs_min=1, patience=4, grad_clip=1.0,
+                step_log_every=50, model_name="patch_hp0")
+    check(os.path.exists(os.path.join(run_dir, "epochs.jsonl")),
+          "epochs.jsonl written by the real loop")
+    check(os.path.exists(os.path.join(run_dir, "checkpoints", "epoch_0.pt")),
+          "epoch checkpoint written (atomic)")
+    with open(os.path.join(run_dir, "epochs.jsonl")) as f:
+        check(len(f.readlines()) >= 1, ">=1 epoch recorded")
+    rec.finish({"rmse": 0.1, "r2": 0.5, "per_station": {}})
 
-    # predict-flow sanity: load GBR + scaler, predict window rows (like run_predict)
-    joblib.dump(scaler, os.path.join(tmpdir, "scaler.pkl"))
-    loaded_gbr = joblib.load(os.path.join(tmpdir, "gbr_model.pkl"))
-    gbr = loaded_gbr["model"] if isinstance(loaded_gbr, dict) and "model" in loaded_gbr else loaded_gbr
-    X_all_s = scaler.transform(X_all)
-    raw = gbr.predict(X_all_s[starts_g + SEQ_LEN - 1]).astype(float)
-    c, v = physics_correct(float(raw[0]), peak_period=6.0, depth=28.0,
+    print("\n[6/6] Experiment matrix parse + trainer import probes...")
+    import yaml
+    cfg = yaml.safe_load(open(os.path.join(HERE, "..", "..", "config", "experiments.yaml")))
+    runs = cfg["runs"]
+    models = {}
+    for r in runs:
+        models.setdefault(r["model_key"], []).append(r)
+    check(len(runs) == 18 and len(models) == 6 and all(len(v) >= 3 for v in models.values()),
+          f"matrix: {len(runs)} runs, {len(models)} models, >=3 hp each")
+    from models import MODEL_REGISTRY
+    check(sorted(MODEL_REGISTRY) == ["chronos", "decoder_llm", "moirai", "timesfm"],
+          f"registry families: {sorted(MODEL_REGISTRY)}")
+    for fam in ("timesfm", "chronos", "moirai"):
+        try:
+            from models import get_trainer
+            get_trainer(fam)
+            print(f"  [OK] trainer importable: {fam}")
+        except ImportError as e:
+            print(f"  [WARN] trainer '{fam}' needs extra deps (uni2ts/timesfm): {e}")
+
+    # predict-flow sanity: physics correction on a raw scalar (shared layer)
+    c, v = physics_correct(float(2.5), peak_period=6.0, depth=28.0,
                            whth_current=float(whth_ref.iloc[starts_g[0] + SEQ_LEN]))
-    check(c >= 0.0, f"predict-flow: raw={raw[0]:.3f} corrected={c:.3f} ({v} violations)")
+    check(c >= 0.0, f"physics layer: raw=2.5 corrected={c:.3f} ({v} violations)")
 
 finally:
     shutil.rmtree(tmpdir, ignore_errors=True)

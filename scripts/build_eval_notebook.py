@@ -285,7 +285,7 @@ def build():
         "colab": {"provenance": []},
     }
     nbf.validate(nb)
-    out = REPO / "IMOS_eval_colab.ipynb"
+    out = REPO / "notebooks" / "IMOS_eval_colab.ipynb"
     nbf.write(nb, str(out))
     print("Wrote %s (%d cells)" % (out, len(cells)))
 

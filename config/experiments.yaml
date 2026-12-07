@@ -1,0 +1,135 @@
+# =============================================================================
+# experiments.yaml — multi-model fine-tuning matrix (18 runs, 6 models x >=3 hp)
+#
+# Priority 1 = run first: small/fast models bank results early; the 8B models
+# run last so a requeue only costs the most expensive runs. Every run writes
+# continuously to outputs/runs/{model}/{hp}/ (see src/training_logger.py).
+# =============================================================================
+
+global:
+  input_csv: /scratch/user/${USER}/imos_wave/cleaned_data_merged.csv
+  outputs_root: /scratch/user/${USER}/imos_wave/outputs/runs
+  seed: 42
+  split: [0.80, 0.10, 0.10]
+  buffer: 48
+  seq_len: 48
+  patch_size: 12
+  steps_ahead: 1
+  loss: mse
+  grad_clip: 1.0
+  early_stop_patience: 4          # only after epochs_min
+  scheduler: cosine               # CosineAnnealingLR(T_max = epochs_max)
+  checkpoint_keep: 2              # last-N epoch checkpoints + best.pt
+  step_log_every: 10              # 1 for small models (per-run override)
+  workers: auto                   # auto = torch.cuda.device_count()
+  deadline_safety: 0.85           # skip runs whose ETA > 0.85 * remaining wall
+  pre_download: true              # serialize HF downloads before workers spawn
+  wall_hours: 96                  # fallback if RUN_WALL_HOURS is unset
+  # A100-80GB priors, used only until a real per-epoch EMA exists
+  epoch_cost_est_s:
+    moirai2r: 240
+    chronos2: 1500
+    timesfm3: 900
+    llama32_3b: 2160
+    qwen3_8b: 3960
+    llama31_8b: 3960
+
+runs:
+  # -------------------------------------------------- Moirai-2.0-R-small (14M)
+  - {id: moirai2r_hp1, model_key: moirai2r, hp_key: hp1, priority: 1,
+     model_id: ChengShengchuan/moirai-2.0-R-small, family: moirai,
+     lr: 1.0e-3, batch_size: 64, epochs_max: 30, epochs_min: 10,
+     weight_decay: 1.0e-4, step_log_every: 1}
+  - {id: moirai2r_hp2, model_key: moirai2r, hp_key: hp2, priority: 2,
+     model_id: ChengShengchuan/moirai-2.0-R-small, family: moirai,
+     lr: 3.0e-4, batch_size: 64, epochs_max: 30, epochs_min: 10,
+     weight_decay: 1.0e-4, step_log_every: 1}
+  - {id: moirai2r_hp3, model_key: moirai2r, hp_key: hp3, priority: 3,
+     model_id: ChengShengchuan/moirai-2.0-R-small, family: moirai,
+     lr: 1.0e-4, batch_size: 64, epochs_max: 30, epochs_min: 10,
+     weight_decay: 1.0e-4, step_log_every: 1}
+
+  # -------------------------------------------------- Chronos-2 (1.1B, LoRA)
+  - {id: chronos2_hp1, model_key: chronos2, hp_key: hp1, priority: 4,
+     model_id: amazon/chronos-2, family: chronos,
+     lr: 1.0e-4, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 10, epochs_min: 3,
+     weight_decay: 1.0e-3, step_log_every: 1}
+  - {id: chronos2_hp2, model_key: chronos2, hp_key: hp2, priority: 5,
+     model_id: amazon/chronos-2, family: chronos,
+     lr: 5.0e-5, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 10, epochs_min: 3,
+     weight_decay: 1.0e-3, step_log_every: 1}
+  - {id: chronos2_hp3, model_key: chronos2, hp_key: hp3, priority: 6,
+     model_id: amazon/chronos-2, family: chronos,
+     lr: 1.0e-4, lora_r: 16, lora_alpha: 32, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 10, epochs_min: 3,
+     weight_decay: 1.0e-3, step_log_every: 1}
+
+  # -------------------------------------------------- TimesFM-3.0-200M (LoRA)
+  - {id: timesfm3_hp1, model_key: timesfm3, hp_key: hp1, priority: 7,
+     model_id: google/timesfm-3.0-pytorch, family: timesfm,
+     lr: 1.0e-4, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 15, epochs_min: 5,
+     weight_decay: 1.0e-3, step_log_every: 1}
+  - {id: timesfm3_hp2, model_key: timesfm3, hp_key: hp2, priority: 8,
+     model_id: google/timesfm-3.0-pytorch, family: timesfm,
+     lr: 5.0e-5, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 15, epochs_min: 5,
+     weight_decay: 1.0e-3, step_log_every: 1}
+  - {id: timesfm3_hp3, model_key: timesfm3, hp_key: hp3, priority: 9,
+     model_id: google/timesfm-3.0-pytorch, family: timesfm,
+     lr: 1.0e-4, lora_r: 16, lora_alpha: 32, lora_dropout: 0.1,
+     batch_size: 32, epochs_max: 15, epochs_min: 5,
+     weight_decay: 1.0e-3, step_log_every: 1}
+
+  # -------------------------------------------------- Llama-3.2-3B-Instruct
+  - {id: llama32_3b_hp1, model_key: llama32_3b, hp_key: hp1, priority: 10,
+     model_id: meta-llama/Llama-3.2-3B-Instruct, family: decoder_llm, hidden: 3072,
+     lr: 1.0e-4, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 8, epochs_max: 20, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: llama32_3b_hp2, model_key: llama32_3b, hp_key: hp2, priority: 11,
+     model_id: meta-llama/Llama-3.2-3B-Instruct, family: decoder_llm, hidden: 3072,
+     lr: 5.0e-5, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 8, epochs_max: 20, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: llama32_3b_hp3, model_key: llama32_3b, hp_key: hp3, priority: 12,
+     model_id: meta-llama/Llama-3.2-3B-Instruct, family: decoder_llm, hidden: 3072,
+     lr: 1.0e-4, lora_r: 16, lora_alpha: 32, lora_dropout: 0.1,
+     batch_size: 8, epochs_max: 20, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+
+  # -------------------------------------------------- Qwen3-8B (QLoRA)
+  - {id: qwen3_8b_hp1, model_key: qwen3_8b, hp_key: hp1, priority: 13,
+     model_id: Qwen/Qwen3-8B, family: decoder_llm, hidden: 4096,
+     lr: 1.0e-4, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: qwen3_8b_hp2, model_key: qwen3_8b, hp_key: hp2, priority: 14,
+     model_id: Qwen/Qwen3-8B, family: decoder_llm, hidden: 4096,
+     lr: 5.0e-5, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: qwen3_8b_hp3, model_key: qwen3_8b, hp_key: hp3, priority: 15,
+     model_id: Qwen/Qwen3-8B, family: decoder_llm, hidden: 4096,
+     lr: 1.0e-4, lora_r: 16, lora_alpha: 32, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+
+  # -------------------------------------------------- Llama-3.1-8B-Instruct
+  - {id: llama31_8b_hp1, model_key: llama31_8b, hp_key: hp1, priority: 16,
+     model_id: meta-llama/Llama-3.1-8B-Instruct, family: decoder_llm, hidden: 4096,
+     lr: 1.0e-4, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: llama31_8b_hp2, model_key: llama31_8b, hp_key: hp2, priority: 17,
+     model_id: meta-llama/Llama-3.1-8B-Instruct, family: decoder_llm, hidden: 4096,
+     lr: 5.0e-5, lora_r: 8, lora_alpha: 16, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}
+  - {id: llama31_8b_hp3, model_key: llama31_8b, hp_key: hp3, priority: 18,
+     model_id: meta-llama/Llama-3.1-8B-Instruct, family: decoder_llm, hidden: 4096,
+     lr: 1.0e-4, lora_r: 16, lora_alpha: 32, lora_dropout: 0.1,
+     batch_size: 4, epochs_max: 12, epochs_min: 6,
+     weight_decay: 1.0e-3, step_log_every: 10}

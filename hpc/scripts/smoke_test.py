@@ -24,8 +24,11 @@ sys.path.insert(0, f"{SCRATCH}/src")
 from run_pipeline import (
     SEQ_LEN, BUFFER, WINDOW_MAX_STEP_H,
     load_and_impute, engineer_features, physics_correct, valid_window_starts,
-    SeqDataset, FastPatchTransformer, build_te_meta, _per_station_metrics, Logger,
+    SeqDataset, build_te_meta, _per_station_metrics, Logger,
 )
+sys.path.insert(0, f"{SCRATCH}/src")
+from training_logger import RunRecorder
+from models.patch_regressor import PatchRegressor, FakeEncoder
 
 import joblib
 import torch
@@ -89,18 +92,57 @@ check(len(steps) > 0 and np.nanmax(steps) <= WINDOW_MAX_STEP_H,
       f"max within-window step {np.nanmax(steps):.2f} h <= {WINDOW_MAX_STEP_H} h "
       f"({len(steps):,} steps)")
 
-# ── STAGE 5: FPT forward on real windows ──────────────────────────
-print("\n[5/7] FastPatchTransformer forward (real windows, CPU)...")
+# ── STAGE 5: PatchRegressor forward + RunRecorder roundtrip ───────
+print("\n[5/7] PatchRegressor forward + RunRecorder roundtrip (real windows, CPU)...")
 device = torch.device("cpu")
 n_feat = len(feat_cols)
-model = FastPatchTransformer(n_feat).to(device)
+encoder = FakeEncoder(hidden=64)
+model = PatchRegressor(encoder, n_feat, hidden=64).to(device)
 model.eval()
 te_ds = SeqDataset(X_test_s, y_all[s90+BUFFER:], valid=te)
 x0, y0 = te_ds[0]
 check(x0.shape == (SEQ_LEN, n_feat), f"window shape {tuple(x0.shape)}")
 with torch.no_grad():
     out = model(x0.unsqueeze(0).to(device))
-check(out.shape == (1,), f"FPT output shape {tuple(out.shape)}")
+check(out.shape == (1,), f"PatchRegressor output shape {tuple(out.shape)}")
+
+# RunRecorder roundtrip: all persistence sinks exercised on a temp run dir
+# shaped like production (outputs/runs/{model}/{hp}) so the shared
+# index.jsonl sink is exercised too
+tmp_root = tempfile.mkdtemp(prefix="recorder_roundtrip_")
+tmp_run = os.path.join(tmp_root, "runs", "patch", "hp0")
+try:
+    rec = RunRecorder(tmp_run, "smoke_roundtrip", LOG, checkpoint_keep=2)
+    cfg = {"model_key": "patch", "hp_key": "hp0", "model_id": "fake/fake",
+           "priority": 0, "lr": 1e-4, "batch_size": 8, "epochs_max": 2,
+           "epochs_min": 1, "weight_decay": 1e-3, "split": [0.8, 0.1, 0.1],
+           "buffer": 48, "seq_len": 48, "patch_size": 12, "seed": 42,
+           "hidden": 64, "n_feat": n_feat, "family": "patch"}
+    rec.start(cfg)
+    rec.update({"n_trainable": 42, "n_total": 4242, "node": "smoke", "gpu_id": -1})
+    rec.log_step(0, 0, {"loss": 0.5, "grad_norm": 0.1, "lr": 1e-4})
+    rec.log_epoch(0, {"train_loss": 0.5, "val_loss": 0.4, "epoch_duration_s": 1.0,
+                      "is_best": True, "lr": 1e-4})
+    rec.save_predictions("val", 0, ["t1", "t2"], ["m1", "m2"],
+                         [0.5, 0.6], [0.5, 0.6], [0.55, 0.65], [0, 0])
+    rec.save_checkpoint(0, {"epoch": 0, "model": {"proj.weight": torch.zeros(4, 4)},
+                            "optimizer": {}, "scheduler": {}, "best_val": 0.4},
+                        is_best=True)
+    rec.save_predictions("test", -1, ["t3"], ["m1"], [0.7], [0.7], [0.72], [0])
+    rec.finish({"rmse": 0.1, "r2": 0.9, "per_station": {}, "val_rmse_best": 0.4})
+    for fname in ("run.json", "epochs.jsonl", "steps.jsonl", "system.jsonl",
+                  "errors.log", "results.json", "test_predictions.csv",
+                  "checkpoints/epoch_0.pt", "checkpoints/best.pt"):
+        check(os.path.exists(os.path.join(tmp_run, fname)),
+              f"recorder artifact {fname}")
+    with open(os.path.join(tmp_run, "epochs.jsonl")) as f:
+        check(len(f.readlines()) >= 1, "epochs.jsonl has >=1 line")
+    with open(os.path.join(tmp_run, "run.json")) as f:
+        check(json.load(f)["status"] == "completed", "run.json status=completed")
+    with open(os.path.join(tmp_root, "runs", "index.jsonl")) as f:
+        check(len(f.readlines()) >= 1, "shared index.jsonl has >=1 row")
+finally:
+    shutil.rmtree(tmp_root, ignore_errors=True)
 
 # ── STAGE 6: Physics correction + per-station metrics ─────────────
 print("\n[6/7] Physics correction + per-station metrics...")

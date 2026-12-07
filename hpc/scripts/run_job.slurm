@@ -1,6 +1,6 @@
 #!/bin/bash --login
 # =============================================================================
-# run_job.slurm ¿ FINAL RUN for the research paper on Bunya HPC
+# run_job.slurm — multi-model fine-tuning matrix (6 models x 3 hp = 18 runs)
 # =============================================================================
 #
 # Complete end-to-end execution:
@@ -8,16 +8,20 @@
 #   2. Pre-flight environment check
 #   3. Smoke test
 #   4. Extended test
-#   5. Train all models
-#   6. Profile trained models
-#   7. GBR prediction
-#   8. Generate research report
-#   9. Generate final report
+#   5. Fine-tune the 18-run matrix (src/run_experiments.py +
+#      config/experiments.yaml; TimesFM 3.0, Chronos-2, Moirai-2.0-R-small,
+#      Qwen3-8B, Llama-3.1-8B-Instruct, Llama-3.2-3B-Instruct)
+#   6. Post-training summary (verify_matrix.py + leaderboard CSV)
 #
-# Bunya HPC resources:
-#   GPU: 1x NVIDIA A100 (80 GB) on bun068 — the only gpu_cuda node not under a
-#        maintenance hold (all H100 / MIG / L40s nodes are MIXED+PLANNED and
-#        refuse new jobs during maintenance windows)
+# Requeue-safe: every run checkpoints atomically; the driver skips completed
+# runs and resumes interrupted ones; runs that cannot fit the remaining
+# walltime are marked skipped_deadline and re-scheduled on the next job.
+#
+# Bunya HPC resources (scale to N GPUs by changing --gres=gpu:h100:N - the
+# driver auto-detects the count via torch.cuda.device_count()):
+#   GPU: 1x NVIDIA H100 PCIe (80 GB). Chosen after 2026-09-25 inspection:
+#        gpu_cuda queue was empty and H100 nodes were schedulable (the old
+#        maintenance hold had ended). Fallback if H100 pends: a100:1.
 #   CPU: 16 cores
 #   RAM: 100 GB
 #   Time: 4 days
@@ -30,7 +34,7 @@
 
 #SBATCH --partition=gpu_cuda
 #SBATCH --qos=gpu
-#SBATCH --gres=gpu:a100:1
+#SBATCH --gres=gpu:h100:1
 
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -39,6 +43,7 @@
 #SBATCH --time=4-00:00:00
 
 #SBATCH --account=a_jcu_hpc
+#SBATCH --export=ALL
 
 #SBATCH --requeue
 #SBATCH --mail-type=END,FAIL
@@ -57,7 +62,7 @@ set -euo pipefail
 # =============================================================================
 
 echo "======================================================================"
-echo "WHTH PREDICTION PIPELINE ¿ BUNYA HPC"
+echo "WHTH PREDICTION PIPELINE - BUNYA HPC"
 echo "======================================================================"
 echo "Job ID        : ${SLURM_JOB_ID:-N/A}"
 echo "Job Name      : ${SLURM_JOB_NAME:-N/A}"
@@ -73,7 +78,7 @@ echo "SLURM RESOURCE CONFIGURATION"
 echo "----------------------------------------------------------------------"
 echo "CPUs          : ${SLURM_CPUS_PER_TASK:-N/A}"
 echo "Memory        : 100G"
-echo "GPU           : NVIDIA A100 80GB x1"
+echo "GPU           : ${SLURM_JOB_GRES:-N/A} (see nvidia-smi below)"
 echo "Time limit    : 4 days"
 echo "======================================================================"
 
@@ -196,36 +201,111 @@ python -m pip --version
 
 
 # =============================================================================
-# Python dependencies
+# Python dependencies — VERIFY-ONLY + install missing model extras
 # =============================================================================
+#
+# The core stack (torch/torchvision/transformers/peft/bitsandbytes/accelerate)
+# is PRE-VERIFIED by scripts/env_check.py on the login node — it is NEVER
+# reinstalled here: an unpinned reinstall silently upgrades/downgrades the
+# conda env mid-project (a previous job run left torch 2.4.1 vs torchvision
+# 0.20.1, breaking every import chain). Only the multi-model extras that are
+# actually missing get installed, pinned to the versions the trainers were
+# written against.
 
 echo
 echo "======================================================================"
-echo "INSTALL / UPDATE PYTHON DEPENDENCIES"
+echo "PYTHON DEPENDENCIES (verify + install missing extras)"
 echo "======================================================================"
 
-python -m pip install --quiet --upgrade pip
+python - <<'PY'
+import subprocess, sys
 
-python -m pip install --quiet \
-    numpy \
-    pandas \
-    scipy \
-    matplotlib \
-    seaborn \
-    scikit-learn \
-    statsmodels \
-    transformers \
-    accelerate \
-    peft \
-    bitsandbytes \
-    tokenizers \
-    safetensors \
-    pyyaml \
-    psutil \
-    networkx \
-    Pillow
+def has_chronos():
+    try:
+        import chronos
+        from chronos import Chronos2Pipeline  # noqa: F401
+        return True
+    except Exception:
+        return False
 
-echo "Python dependencies installed."
+def has_timesfm():
+    try:
+        import timesfm
+        from timesfm import TimesFM3Torch  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+EXTRAS = [
+    ("uni2ts",              "uni2ts==2.0.0",               lambda: __import__("uni2ts")),
+    ("timesfm",             "timesfm==3.0.2",              has_timesfm),
+    ("chronos-forecasting", "chronos-forecasting==2.3.2",  has_chronos),
+    ("einops",              "einops",                      lambda: __import__("einops")),
+    ("protobuf",            "protobuf",                    lambda: __import__("protobuf")),
+    ("pynvml",              "pynvml",                      lambda: __import__("pynvml")),
+]
+missing = []
+for label, pkg, present in EXTRAS:
+    try:
+        ok = bool(present())
+    except Exception:
+        ok = False
+    if ok:
+        print(f"[extras] OK       {label}")
+    else:
+        print(f"[extras] MISSING  {label} - installing {pkg}")
+        missing.append(pkg)
+for pkg in missing:
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", pkg])
+    if r.returncode != 0:
+        print(f"WARNING: install FAILED for {pkg} - its model runs will fail "
+              f"fast with fix instructions")
+print("[extras] done")
+PY
+
+echo
+echo "======================================================================"
+echo "ENV SANITY (torch/torchvision alignment - hard fail)"
+echo "======================================================================"
+
+python - <<'PY'
+import sys
+fails = []
+t = None
+try:
+    import torch
+    t = torch.__version__.split("+")[0]
+    if not (t.startswith("2.4") or t.startswith("2.5")):
+        fails.append(f"torch {torch.__version__} (need 2.4.x or 2.5.x)")
+    if not getattr(torch, "version", None) or not torch.version.cuda:
+        fails.append("torch has no CUDA support (CPU build installed)")
+except Exception as e:
+    fails.append(f"torch import failed: {type(e).__name__}")
+try:
+    import torchvision
+    tv = torchvision.__version__.split("+")[0]
+    if t is not None:
+        # official pairing: torchvision 0.19.x <-> torch 2.4.x, 0.20.x <-> 2.5.x
+        want = "0.19" if t.startswith("2.4") else "0.20"
+        if not tv.startswith(want):
+            fails.append(f"torchvision {tv} does not match torch {t} (need {want}.x)")
+except Exception as e:
+    fails.append(f"torchvision import failed: {type(e).__name__}")
+for mod in ("peft", "transformers", "bitsandbytes", "accelerate", "safetensors"):
+    try:
+        __import__(mod)
+    except Exception as e:
+        fails.append(f"{mod}: {type(e).__name__}")
+if fails:
+    print("FATAL: environment mismatch - " + "; ".join(fails))
+    print("Repair on the login node:")
+    print("  conda activate deepseek_env")
+    print("  pip install \"torchvision==0.19.1+cu121\" --index-url https://download.pytorch.org/whl/cu121   # if torch is 2.4.x")
+    print("  (if torch is 2.5.x: pip install \"torchvision==0.20.1+cu121\" --index-url https://download.pytorch.org/whl/cu121)")
+    print("  (conda alternative: conda install -n deepseek_env pytorch==2.5.1 torchvision==0.20.1 pytorch-cuda=12.1 -c pytorch -c nvidia -y)")
+    sys.exit(1)
+print(f"env sanity OK: torch {torch.__version__} / torchvision {torchvision.__version__} / cuda {torch.version.cuda}")
+PY
 
 
 # =============================================================================
@@ -277,8 +357,13 @@ export TRANSFORMERS_CACHE="${HF_CACHE_DIR}"
 export TMPDIR="${TMP_DIR}"
 
 # Hugging Face token:
-# Set HF_TOKEN before submitting the job, or export it in your environment.
+# Set HF_TOKEN before submitting the job, or export it in your environment,
+# or store it once in ~/.hf_token (chmod 600) - read below as a fallback.
 # Do not hard-code your token into this script.
+if [[ -z "${HF_TOKEN:-}" && -f "${HOME}/.hf_token" ]]; then
+    export HF_TOKEN="$(cat "${HOME}/.hf_token")"
+    echo "HF_TOKEN : loaded from ${HOME}/.hf_token"
+fi
 export HF_TOKEN="${HF_TOKEN:-}"
 
 
@@ -339,13 +424,13 @@ echo "  src/run_pipeline.py"
 
 echo
 echo "======================================================================"
-echo "PRE-FLIGHT 1/3 ¿ ENVIRONMENT CHECK"
+echo "PRE-FLIGHT 1/3 - ENVIRONMENT CHECK"
 echo "======================================================================"
 
-if [[ -f "env_check.py" ]]; then
-    srun python env_check.py
+if [[ -f "scripts/env_check.py" ]]; then
+    srun python scripts/env_check.py
 else
-    echo "env_check.py not found ¿ skipping."
+    echo "scripts/env_check.py not found - skipping."
 fi
 
 
@@ -355,13 +440,13 @@ fi
 
 echo
 echo "======================================================================"
-echo "PRE-FLIGHT 2/3 ¿ SMOKE TEST"
+echo "PRE-FLIGHT 2/3 - SMOKE TEST"
 echo "======================================================================"
 
-if [[ -f "smoke_test.py" ]]; then
-    srun python smoke_test.py
+if [[ -f "scripts/smoke_test.py" ]]; then
+    srun python scripts/smoke_test.py
 else
-    echo "smoke_test.py not found ¿ skipping."
+    echo "scripts/smoke_test.py not found - skipping."
 fi
 
 
@@ -371,13 +456,13 @@ fi
 
 echo
 echo "======================================================================"
-echo "PRE-FLIGHT 3/3 ¿ EXTENDED TEST"
+echo "PRE-FLIGHT 3/3 - EXTENDED TEST"
 echo "======================================================================"
 
-if [[ -f "extended_test.py" ]]; then
-    srun python extended_test.py
+if [[ -f "scripts/extended_test.py" ]]; then
+    srun python scripts/extended_test.py
 else
-    echo "extended_test.py not found ¿ skipping."
+    echo "scripts/extended_test.py not found - skipping."
 fi
 
 
@@ -387,20 +472,30 @@ fi
 
 echo
 echo "======================================================================"
-echo "TRAINING ¿ ALL MODELS"
+echo "TRAINING - ALL MODELS"
 echo "======================================================================"
+
+# Fail-fast GPU gate: every model family must build, have >0 trainable
+# parameters, and complete one forward+backward through the trainer's exact
+# input path. Job 29859476 marked all 18 runs failed within 3 minutes; this
+# gate stops such a job before the training loop with one clear message.
+# Cache is warm on scratch, so this costs a few minutes; safe on requeue.
+echo "----------------------------------------------------------------------"
+echo "MODEL PROBE GATE (all 6 families, GPU forward+backward)"
+echo "----------------------------------------------------------------------"
+if ! timeout 45m srun python scripts/probe_models.py; then
+    echo "FATAL: model probe failed - see the [FAIL] lines above."
+    echo "No training was started. Fix the failing family and resubmit."
+    exit 1
+fi
 
 TRAIN_START=$(date +%s)
 
-srun python src/run_pipeline.py \
-    --input "${INPUT_FILE}" \
-    --output "${OUTPUT_DIR}" \
-    --checkpoint_dir "${CHECKPOINT_DIR}" \
-    --model all \
-    --epochs 80 \
-    --batch_size 128 \
-    --llama_batch_size 4 \
-    --hf_token "${HF_TOKEN}"
+# Wall budget for the deadline manager (requeue-safe: remaining runs continue)
+export RUN_WALL_START=$(date +%s)
+export RUN_WALL_HOURS=96
+# HF_TOKEN stays in the environment — never on a command line (S1)
+srun python src/run_experiments.py --config config/experiments.yaml
 
 TRAIN_END=$(date +%s)
 TRAIN_DURATION=$((TRAIN_END - TRAIN_START))
@@ -411,80 +506,21 @@ echo "Training duration: ${TRAIN_DURATION} seconds"
 
 
 # =============================================================================
-# MODEL PROFILING
+# POST-TRAINING SUMMARY
 # =============================================================================
 
 echo
 echo "======================================================================"
-echo "MODEL PROFILING"
+echo "POST-TRAINING SUMMARY"
 echo "======================================================================"
 
-if [[ -f "src/profile_models.py" ]]; then
-    srun python src/profile_models.py \
-        --input "${INPUT_FILE}" \
-        --output "${OUTPUT_DIR}" \
-        --checkpoint_dir "${CHECKPOINT_DIR}"
-else
-    echo "src/profile_models.py not found ¿ skipping profiler."
+if [[ -f "scripts/verify_matrix.py" ]]; then
+    srun python scripts/verify_matrix.py --summary "${OUTPUT_DIR}/runs" || true
 fi
 
-
-# =============================================================================
-# GBR PREDICTION
-# =============================================================================
-
-echo
-echo "======================================================================"
-echo "GBR PREDICTION"
-echo "======================================================================"
-
-if [[ -f "src/run_pipeline.py" ]]; then
-    srun python src/run_pipeline.py \
-        --input "${INPUT_FILE}" \
-        --output "${OUTPUT_DIR}" \
-        --checkpoint_dir "${CHECKPOINT_DIR}" \
-        --model gbr \
-        --predict
-else
-    echo "Pipeline script not found ¿ skipping GBR prediction."
-fi
-
-
-# =============================================================================
-# REPORT GENERATION
-# =============================================================================
-
-echo
-echo "======================================================================"
-echo "REPORT GENERATION"
-echo "======================================================================"
-
-if [[ -f "src/generate_report.py" ]]; then
-    srun python src/generate_report.py \
-        --input "${INPUT_FILE}" \
-        --output "${OUTPUT_DIR}" \
-        --checkpoint_dir "${CHECKPOINT_DIR}"
-else
-    echo "src/generate_report.py not found ¿ skipping report generation."
-fi
-
-
-# =============================================================================
-# FINAL REPORT
-# =============================================================================
-
-echo
-echo "======================================================================"
-echo "FINAL REPORT"
-echo "======================================================================"
-
-if [[ -f "src/final_report.py" ]]; then
-    srun python src/final_report.py \
-        --input "${INPUT_FILE}" \
-        --output "${OUTPUT_DIR}" \
-        --checkpoint_dir "${CHECKPOINT_DIR}"
-else
-    echo "src/final_report.py not found ¿ skipping final report."
+if [[ -f "${OUTPUT_DIR}/runs/all_runs_summary.csv" ]]; then
+    echo "---- all_runs_summary.csv ----"
+    column -s, -t < "${OUTPUT_DIR}/runs/all_runs_summary.csv" || true
 fi
 
 
@@ -527,7 +563,7 @@ echo "Node          : ${SLURMD_NODENAME:-N/A}"
 echo "Account       : a_jcu_hpc"
 echo "Partition     : gpu_cuda"
 echo "QoS           : gpu"
-echo "GPU           : A100 80GB x1"
+echo "GPU           : ${SLURM_JOB_GRES:-N/A}"
 echo "CPU           : 16"
 echo "Memory        : 100G"
 echo "Time limit    : 4 days"

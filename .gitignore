@@ -19,6 +19,12 @@ __pycache__/
 *.png
 *.jpg
 *.jpeg
+# ... except the repository's own design assets
+!docs/assets/*.png
+!docs/assets/*.svg
+
+# Generated data summaries
+scripts/merge_summary.txt
 
 # Runtime outputs
 logs/

@@ -28,12 +28,7 @@ jobs:
 
       - name: Syntax check all pipeline code
         run: |
-          python -m py_compile hpc/src/run_pipeline.py hpc/src/moorings.py \
-            hpc/scripts/env_check.py hpc/scripts/smoke_test.py \
-            hpc/scripts/extended_test.py hpc/scripts/Pipeline_libraries_test.py \
-            scripts/export_for_hpc.py scripts/merge_and_report.py \
-            scripts/generate_merged_eda.py scripts/eda_report.py \
-            scripts/generate_report.py scripts/step1_llm_cleaning.py
+          python -m compileall -q hpc scripts
 
       - name: Run local pipeline test (synthetic data, real trainers)
         run: python hpc/scripts/Pipeline_libraries_test.py
@@ -88,7 +83,7 @@ jobs:
         run: |
           python - <<'EOF'
           import nbformat
-          nb = nbformat.read("IMOS_pipeline_colab.ipynb", as_version=4)
+          nb = nbformat.read("notebooks/IMOS_pipeline_colab.ipynb", as_version=4)
           nbformat.validate(nb)
           for i, c in enumerate(nb.cells):
               if c.cell_type == "code":
@@ -165,8 +160,6 @@ jobs:
           EOF
           python build/colab_tree/hpc/src/run_pipeline.py \
             --input build/colab_tree/cleaned_data_merged.csv \
-            --output $SCRATCH_IMOS/outputs \
-            --checkpoint_dir $SCRATCH_IMOS/checkpoints \
-            --model gbr --epochs 3 --batch_size 64
+            --output $SCRATCH_IMOS/outputs
           cd build/colab_tree && python -m hpc.reporting.generate_report \
             --config config/ci_report_config.yaml --no-experiment --jobs 2

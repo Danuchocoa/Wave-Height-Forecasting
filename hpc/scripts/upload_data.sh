@@ -57,7 +57,11 @@ echo "[3/4] Uploading pipeline source code..."
 # O4: --delete removes remote files that no longer exist locally (no stale code)
 rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="run_pipeline.py" \
+    --include="run_experiments.py" \
+    --include="training_logger.py" \
     --include="moorings.py" \
+    --include="models/" \
+    --include="models/**.py" \
     --include="*.py" \
     --exclude="*" \
     "../src/" \
@@ -72,6 +76,8 @@ rsync -avzP --delete -e "ssh -i $SSH_KEY" \
     --include="smoke_test.py" \
     --include="extended_test.py" \
     --include="Pipeline_libraries_test.py" \
+    --include="verify_matrix.py" \
+    --include="probe_models.py" \
     --include="setup_conda.sh" \
     --include="profile_bg.py" \
     --exclude="*" \
@@ -100,7 +106,7 @@ rsync -avzP -e "ssh -i $SSH_KEY" \
     "../__init__.py" \
     "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/hpc/"
 
-for f in "../../config/report_config.yaml" "../../config/report_config_hpc.yaml"; do
+for f in "../../config/report_config.yaml" "../../config/report_config_hpc.yaml" "../../config/experiments.yaml"; do
     if [ -f "$f" ]; then
         rsync -avzP -e "ssh -i $SSH_KEY" \
             "$f" \
@@ -111,6 +117,16 @@ if [ -f "../../requirements-report.txt" ]; then
     rsync -avzP -e "ssh -i $SSH_KEY" \
         "../../requirements-report.txt" \
         "${BUNYA_USER}@${BUNYA_HOST}:${REMOTE_SCRATCH}/scripts/"
+fi
+
+# Step 6: Upload HF token to remote HOME (optional; never stored in scratch)
+echo ""
+echo "[6/6] Uploading HF token to remote HOME..."
+if [ -f "$HOME/.hf_token" ]; then
+    scp -i "$SSH_KEY" "$HOME/.hf_token" "${BUNYA_USER}@${BUNYA_HOST}:.hf_token"
+    ssh -i "$SSH_KEY" "${BUNYA_USER}@${BUNYA_HOST}" "chmod 600 ~/.hf_token && echo TOKEN_INSTALLED"
+else
+    echo "      No local token at $HOME/.hf_token - create it once (paste token, save) and re-run"
 fi
 
 echo ""

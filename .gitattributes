@@ -1,0 +1,4 @@
+# Shell and SLURM scripts MUST keep Unix line endings — sbatch and bash
+# reject CRLF. This overrides any Windows core.autocrlf setting.
+*.sh    text eol=lf
+*.slurm text eol=lf

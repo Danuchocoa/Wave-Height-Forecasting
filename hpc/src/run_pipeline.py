@@ -1,28 +1,23 @@
 #!/usr/bin/env python3
 """
-run_pipeline.py — WHTH Prediction Pipeline for Bunya HPC
+run_pipeline.py — WHTH data pipeline for Bunya HPC (data prep + baselines)
 
-Adapted from WHTH_Prediction_Pipeline_Kaggle.ipynb for HPC deployment.
-Removes Colab/Kaggle-specific code. Uses local /scratch paths.
-Accepts CLI arguments for flexibility.
+This module now contains ONLY the model-agnostic data pipeline and shared
+utilities. All model training lives in `src/models/` and is orchestrated by
+`src/run_experiments.py` (the multi-model fine-tuning matrix in
+`config/experiments.yaml`). GBR, FPT and the single-Llama trainer were removed.
 
-Usage (train, multi-station by default):
+Usage (data prep + persistence baseline, one-shot):
   python run_pipeline.py --input /scratch/user/$USER/imos_wave/cleaned_data_merged.csv \
-                          --output /scratch/user/$USER/imos_wave/outputs \
-                          --model all
+                         --output /scratch/user/$USER/imos_wave/outputs
 
-Usage (single-station regime — reproduces the original pipeline):
-  python run_pipeline.py --input ... --output ... --station "-19.3 147.62 28" --model all
-
-Usage (predict with a trained model):
-  python run_pipeline.py --mode predict --input ... --output ... \
-                          --checkpoint_dir .../checkpoints --model gbr
+The driver (run_experiments.py) reuses load_and_impute / engineer_features /
+valid_window_starts / build_te_meta / SeqDataset / physics_correct verbatim
+and caches the prepared tensors in outputs/runs/_shared/.
 
 Requirements:
-  - Conda env 'deepseek_env' with PyTorch CUDA 12.4, transformers, peft, bitsandbytes
-  - H100 GPU (3×80GB) via SLURM --gres=gpu:h100:3
-
-Sources: UQ RCC hpc-docs (Bunya-User-Guide.md, conda-environment.md)
+  - Conda env 'deepseek_env' with PyTorch CUDA 12.4
+  - GPU via SLURM --gres=gpu:a100:1 (see scripts/run_job.slurm)
 """
 
 import argparse, os, sys, time, json, math, gc, hashlib, warnings
@@ -47,7 +42,7 @@ def preflight_check():
         "statsmodels": "statsmodels",
         # DL
         "torch":       "pytorch",
-        # HF ecosystem (optional: only if --model llama)
+        # HF ecosystem (optional: only needed by models/decoder_llm.py etc.)
         "transformers": "transformers",
         "peft":         "peft",
         "bitsandbytes": "bitsandbytes",
@@ -72,7 +67,7 @@ def preflight_check():
         return False
 
     if hf_missing:
-        print(f"WARNING: HF packages missing (Llama model will be skipped): {hf_missing}")
+        print(f"WARNING: HF packages missing (foundation-model training will be skipped): {hf_missing}")
         print(f"Install: pip install {' '.join(hf_missing)}")
 
     print(f"PRE-FLIGHT OK: Python {sys.version.split()[0]}, "
@@ -90,14 +85,11 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from torch.optim import AdamW
 
 from numpy.lib.stride_tricks import sliding_window_view
 
 from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.metrics import r2_score, mean_squared_error
-from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
 
 warnings.filterwarnings("ignore")
 
@@ -167,7 +159,7 @@ WINDOW_MAX_STEP_H   = 3.0  # contiguity tolerance for 2h-cadence windows
 SEED                = 42
 
 # D5: feature-columns fingerprint embedded in checkpoints and validated on
-# load — set by main()/run_predict() before training/loading
+# load — set by the driver before training
 CURRENT_FEATURE_COLS_SHA = ""
 
 
@@ -470,37 +462,8 @@ def physics_correct(whth_pred, peak_period=None, depth=None, whth_current=None):
     return (float(c), int(v)) if scalar else (c, v)
 
 # =============================================================================
-# MODEL: FastPatchTransformer
+# DATASETS / WINDOWS
 # =============================================================================
-
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model, max_len=200):
-        super().__init__()
-        pe = torch.zeros(max_len, d_model)
-        pos = torch.arange(0, max_len).unsqueeze(1).float()
-        div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.)/d_model))
-        pe[:,0::2] = torch.sin(pos*div); pe[:,1::2] = torch.cos(pos*div)
-        self.register_buffer("pe", pe.unsqueeze(0))
-    def forward(self, x): return x + self.pe[:,:x.size(1),:]
-
-class FastPatchTransformer(nn.Module):
-    def __init__(self, n_feat, seq_len=48, patch_size=12, d_model=256, n_heads=8, n_layers=4, dropout=0.2):
-        super().__init__()
-        self.seq_len=seq_len; self.patch_size=patch_size
-        self.n_patches = seq_len//patch_size; self.patch_dim = patch_size*n_feat
-        self.proj = nn.Linear(self.patch_dim, d_model)
-        self.pos_enc = PositionalEncoding(d_model)
-        self.norm = nn.LayerNorm(d_model); self.drop = nn.Dropout(dropout)
-        enc = nn.TransformerEncoderLayer(d_model, n_heads, d_model*4, dropout, "gelu", batch_first=True)
-        self.encoder = nn.TransformerEncoder(enc, n_layers)
-        w = np.linspace(0.1, 0.5, self.n_patches)
-        self.pool_w = nn.Parameter(torch.tensor(w/w.sum(), dtype=torch.float32).view(1, self.n_patches, 1))
-        self.head = nn.Sequential(nn.Linear(d_model, d_model//2), nn.GELU(), nn.Dropout(dropout), nn.Linear(d_model//2, 1))
-    def forward(self, x):
-        B = x.shape[0]
-        x = x.view(B, self.n_patches, self.patch_size, -1).reshape(B, self.n_patches, self.patch_dim)
-        x = self.norm(self.pos_enc(self.proj(x))); x = self.drop(self.encoder(x))
-        return self.head((x * torch.softmax(self.pool_w, dim=1)).sum(1)).squeeze(-1)
 
 class SeqDataset(Dataset):
     def __init__(self, X, y, L=48, H=1, valid=None):
@@ -569,553 +532,37 @@ def _per_station_metrics(station_labels, acts, preds):
         out[lab] = entry
     return out
 
-def train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test, device, out_dir, log,
-              te_meta, epochs=80, batch_size=128,
-              tr_starts=None, va_starts=None, te_starts=None, preds_path=None):
-    BS=batch_size; LR=1e-3; EP=epochs; PAT=10
-    t_ds = SeqDataset(X_train_s, y_train, valid=tr_starts)
-    v_ds = SeqDataset(X_val_s, y_val, valid=va_starts)
-    te_ds = SeqDataset(X_test_s, y_test, valid=te_starts)
-    t_ldr = DataLoader(t_ds, BS, shuffle=True, drop_last=True)
-    v_ldr = DataLoader(v_ds, BS, shuffle=False)
-    te_ldr = DataLoader(te_ds, BS, shuffle=False)
-
-    n_feat = X_train_s.shape[1]
-    model = FastPatchTransformer(n_feat).to(device)
-    log._log(f"FPT params: {sum(p.numel() for p in model.parameters()):,}")
-
-    optim = AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(optim, mode='min', factor=0.5, patience=5)
-    crit = nn.MSELoss()
-
-    best_val = float("inf"); pat = 0; hist = {"train":[], "val":[], "lr":[]}
-    ckpt_path = os.path.join(out_dir, "fpt_epoch.pt")
-    best_path = os.path.join(out_dir, "fpt_best.pt")
-
-    # Resume from the last epoch checkpoint if a previous run was time-limited
-    start_ep = 0
-    if os.path.exists(ckpt_path):
-        try:
-            ck = torch.load(ckpt_path, weights_only=True)
-            model.load_state_dict(ck["model"])
-            optim.load_state_dict(ck["optimizer"])
-            sched.load_state_dict(ck["scheduler"])
-            best_val = float(ck.get("best_val", float("inf")))
-            start_ep = int(ck.get("epoch", -1)) + 1
-            log._log(f"FPT RESUME from {ckpt_path}: epoch {start_ep}, best val {best_val:.6f}")
-        except Exception as e:
-            log._log(f"FPT resume failed ({str(e)[:200]}); training from scratch")
-            start_ep = 0
-
-    for ep in range(start_ep, EP):
-        model.train(); tr_l = 0.0
-        for x, y in t_ldr:
-            x, y = x.to(device), y.to(device); optim.zero_grad()
-            loss = crit(model(x), y); loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); optim.step(); tr_l += loss.item()
-        tr_l /= len(t_ldr); hist["train"].append(tr_l)
-
-        model.eval(); v_l = 0.0
-        with torch.no_grad():
-            for x, y in v_ldr: v_l += crit(model(x.to(device)), y.to(device)).item()
-        v_l /= len(v_ldr); hist["val"].append(v_l); sched.step(v_l)
-        hist["lr"].append(float(optim.param_groups[0]["lr"]))
-
-        improved = v_l < best_val
-        if improved:
-            best_val = v_l; pat = 0
-            _atomic_save({"model": model.state_dict(), "n_feat": n_feat,
-                          "feature_cols_sha": CURRENT_FEATURE_COLS_SHA}, best_path)
-        else: pat += 1
-
-        ckpt = {"epoch": ep, "model": model.state_dict(), "optimizer": optim.state_dict(),
-                "scheduler": sched.state_dict(), "best_val": best_val}
-        _atomic_save(ckpt, ckpt_path)
-
-        if (ep+1) % 10 == 0 or ep == 0:
-            log._log(f"FPT Ep {ep+1:3d} Tr {tr_l:.6f} Val {v_l:.6f} RMSE {math.sqrt(v_l):.4f} {'*BEST*' if improved else ''}")
-        if pat >= PAT: log._log(f"FPT early stop @{ep+1}"); break
-        clear_memory()
-
-    try:
-        ck = torch.load(best_path, weights_only=True)
-        model.load_state_dict(ck["model"] if isinstance(ck, dict) and "model" in ck else ck)
-    except Exception as e:
-        log._log(f"WARNING: could not load best checkpoint ({str(e)[:120]}); using final weights")
-    model.eval()
-    preds, acts = [], []
-    with torch.no_grad():
-        for x, y in te_ldr: preds.extend(model(x.to(device)).cpu().numpy()); acts.extend(y.numpy())
-    preds = np.array(preds); acts = np.array(acts)
-
-    # Physics correction with raw peak period/depth per window (vectorized)
-    preds_c, viol = physics_correct(preds,
-                                    peak_period=te_meta["wppe"],
-                                    depth=te_meta["depth"],
-                                    whth_current=te_meta["whth_current"])
-    n_viol = int(np.asarray(viol).sum())
-    preds_c = np.array(preds_c)
-
-    rmse = np.sqrt(mean_squared_error(acts, preds_c)); r2 = r2_score(acts, preds_c)
-    per_station = _per_station_metrics(te_meta["station"], acts, preds_c)
-    log._log(f"FPT: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds)} windows)")
-    if preds_path:
-        pd.DataFrame({
-            "TIME": te_meta["time"], "station": te_meta["station"],
-            "WHTH_pred_raw": preds, "WHTH_pred_corrected": preds_c,
-            "n_violations": viol, "WHTH_actual": acts,
-        }).to_csv(preds_path, index=False)
-        log._log(f"Test predictions saved: {preds_path}")
-    clear_memory()
-    return rmse, r2, hist, per_station
-
 # =============================================================================
-# MODEL: Gradient Boosting
-# =============================================================================
-
-def train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols, out_dir, log, te_meta=None,
-              te_starts=None, preds_path=None):
-    param_dist = {"n_estimators":[300,500,700],"max_depth":[4,5,7],
-                  "learning_rate":[0.01,0.03,0.05],"subsample":[0.7,0.8,1.0],"min_samples_leaf":[5,10,20]}
-    gbr_base = GradientBoostingRegressor(random_state=42)
-    # R6: TimeSeriesSplit — default KFold on time-ordered data validates fold 1
-    # on EARLIER data than it trains on (mild temporal leakage)
-    search = RandomizedSearchCV(gbr_base, param_dist, n_iter=15,
-                                 cv=TimeSeriesSplit(n_splits=3),
-                                 scoring="neg_root_mean_squared_error", n_jobs=-1, random_state=42)
-    search.fit(X_train_s, y_train)
-    log._log(f"GBR best: {search.best_params_}")
-
-    gbr = search.best_estimator_
-    joblib.dump({"model": gbr, "n_feat": len(feat_cols),
-                 "feature_cols_sha": _feature_cols_sha(feat_cols)},
-                os.path.join(out_dir, "gbr_model.pkl"))
-    log._log(f"GBR model saved: {os.path.join(out_dir, 'gbr_model.pkl')}")
-
-    preds = gbr.predict(X_test_s)
-    # GBR predicts per ROW — te_meta must be row-aligned with X_test_s
-    # (build_te_meta over np.arange(s90+BUFFER, N)), not window-based.
-    if te_meta is not None and len(te_meta["whth_current"]) != len(preds):
-        log._log(f"FATAL: train_gbr expects row-aligned te_meta "
-                 f"({len(preds)} test rows, got {len(te_meta['whth_current'])} meta entries)")
-        sys.exit(1)
-    # Physics correction per row (GBR predicts per row, not per window; vectorized)
-    if te_meta is not None:
-        wppe, depth = te_meta["wppe"], te_meta["depth"]
-        wc = te_meta["whth_current"]
-    else:
-        wppe = depth = None
-        wc = np.concatenate([[y_test[0]], y_test[:-1]]) if len(y_test) else np.array([])
-    preds_c, viol = physics_correct(preds, peak_period=wppe, depth=depth, whth_current=wc)
-    n_viol = int(np.asarray(viol).sum())
-
-    # D4: report GBR on the SAME window set as FPT/Llama/Persistence so the
-    # metrics in results.json are comparable; row-wise kept as a secondary log.
-    rmse_all = np.sqrt(mean_squared_error(y_test, preds_c))
-    r2_all = r2_score(y_test, preds_c)
-    if te_starts is not None and len(te_starts) > 0:
-        wpos = te_starts + SEQ_LEN
-        actw = y_test[wpos]
-        predw = preds_c[wpos]
-        rmse = np.sqrt(mean_squared_error(actw, predw))
-        r2 = r2_score(actw, predw)
-        per_station = (_per_station_metrics(te_meta["station"][wpos], actw, predw)
-                       if te_meta is not None else {})
-        log._log(f"GBR (windows): RMSE={rmse:.4f}m R2={r2:.4f} — "
-                 f"all rows: RMSE={rmse_all:.4f}m R2={r2_all:.4f} "
-                 f"({n_viol} physics corrections / {len(preds)} rows)")
-    else:
-        rmse, r2 = rmse_all, r2_all
-        per_station = _per_station_metrics(te_meta["station"], y_test, preds_c) if te_meta is not None else {}
-        log._log(f"GBR: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds)} rows)")
-
-    # Feature importance
-    imp = pd.DataFrame({"feature": feat_cols, "importance": gbr.feature_importances_}).sort_values("importance", ascending=False)
-    imp.to_csv(os.path.join(out_dir, "feature_importance.csv"), index=False)
-
-    # Report feed: save test predictions (window rows when te_starts given)
-    if preds_path and te_meta is not None:
-        if te_starts is not None and len(te_starts) > 0:
-            wpos = te_starts + SEQ_LEN
-        else:
-            wpos = np.arange(len(preds_c))
-        pd.DataFrame({
-            "TIME": te_meta["time"][wpos], "station": te_meta["station"][wpos],
-            "WHTH_pred_raw": preds[wpos], "WHTH_pred_corrected": preds_c[wpos],
-            "n_violations": np.asarray(viol)[wpos], "WHTH_actual": y_test[wpos],
-        }).to_csv(preds_path, index=False)
-        log._log(f"Test predictions saved: {preds_path}")
-    return rmse, r2, per_station
-
-# =============================================================================
-# MODEL: Llama-3.1-8B + QLoRA
-# =============================================================================
-
-def build_pllama(n_feat, hf_token, device, log):
-    """Load Llama-3.1-8B in 4-bit, apply LoRA, build the PatchLlamaRegressor
-    wrapper. Shared by train_llama and predict mode."""
-    from transformers import AutoModelForCausalLM
-    try:
-        from transformers import BitsAndBytesConfig
-    except ImportError:
-        from transformers.quantizers import BitsAndBytesConfig
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training, TaskType
-
-    if hf_token: os.environ["HF_TOKEN"] = hf_token
-
-    # token=True reads from HF_TOKEN env var; token=None disables auth
-    _token = hf_token if hf_token else True
-
-    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16,
-                             bnb_4bit_use_double_quant=True, bnb_4bit_quant_type="nf4")
-    log._log("Loading Llama-3.1-8B in 4-bit...")
-
-    # transformers v5 uses dtype=; v4 uses torch_dtype=. Try v5 first.
-    # device_map={"":0} pins ALL modules to cuda:0 (device_map="auto"
-    # scattered some modules to CPU on MIG slices -> device mismatch)
-    load_kwargs = dict(quantization_config=bnb, device_map={"": 0}, token=_token)
-    try:
-        base = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-3.1-8B",
-                                                    dtype=torch.bfloat16, **load_kwargs)
-    except TypeError:
-        base = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-3.1-8B",
-                                                    torch_dtype=torch.bfloat16, **load_kwargs)
-
-    base = prepare_model_for_kbit_training(base)
-    base.config.use_cache = False
-
-    lora_cfg = LoraConfig(task_type=TaskType.CAUSAL_LM, r=8, lora_alpha=16, lora_dropout=0.1,
-                           target_modules=["q_proj","k_proj","v_proj","o_proj"], bias="none")
-    llm = get_peft_model(base, lora_cfg)
-    n_tr = sum(p.numel() for p in llm.parameters() if p.requires_grad)
-    log._log(f"Llama loaded: {n_tr:,} trainable params")
-
-    # PatchLlamaRegressor
-    class PatchLlamaRegressor(nn.Module):
-        def __init__(self, llama_model, n_feat, seq_len=48, patch_size=12, hidden=4096):
-            super().__init__()
-            self.seq_len=seq_len; self.patch_size=patch_size
-            self.n_patches=seq_len//patch_size; self.patch_dim=patch_size*n_feat
-            self.proj=nn.Linear(self.patch_dim,hidden)
-            self.pos_emb=nn.Parameter(torch.randn(1,self.n_patches,hidden)*0.02)
-            self.norm=nn.LayerNorm(hidden); self.llama=llama_model
-            self.head=nn.Sequential(nn.Linear(hidden,256),nn.GELU(),nn.Dropout(0.1),nn.Linear(256,1))
-        def forward(self,x):
-            B=x.shape[0]; x=x.view(B,self.n_patches,self.patch_size,-1).reshape(B,self.n_patches,self.patch_dim)
-            x=self.norm(self.proj(x)+self.pos_emb)
-            out=self.llama(inputs_embeds=x,output_hidden_states=True,use_cache=False)
-            return self.head(out.hidden_states[-1].mean(1)).squeeze(-1)
-
-    for p in llm.base_model.parameters(): p.requires_grad = False
-    pllama = PatchLlamaRegressor(llm, n_feat)
-
-    # Move wrapper layers to the GPU (base Llama already pinned by device_map)
-    # This was the CPU/cuda mismatch: proj/norm/head/pos_emb stayed on CPU
-    pllama.proj = pllama.proj.to(device)
-    pllama.norm = pllama.norm.to(device)
-    pllama.head = pllama.head.to(device)
-    pllama.pos_emb = torch.nn.Parameter(pllama.pos_emb.detach().to(device))
-    log._log(f"PatchLlamaRegressor placed on {device}")
-    return pllama
-
-def train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
-                device, out_dir, hf_token, log, te_meta, epochs=50, batch_size=4,
-                tr_starts=None, va_starts=None, te_starts=None, preds_path=None):
-    try:
-        pllama = build_pllama(X_train_s.shape[1], hf_token, device, log)
-
-        # Training: ceiling 50, min 10 epochs, early stop (patience 5) only after min
-        BS=batch_size; EP_LLM=epochs; PAT_LLM=5; MIN_LLM=10
-        t_ds=SeqDataset(X_train_s,y_train,valid=tr_starts)
-        v_ds=SeqDataset(X_val_s,y_val,valid=va_starts)
-        te_ds=SeqDataset(X_test_s,y_test,valid=te_starts)
-        t2=DataLoader(t_ds,BS,shuffle=True,drop_last=True); v2=DataLoader(v_ds,BS); te2=DataLoader(te_ds,BS)
-        log._log(f"Llama batches: train={len(t2)} val={len(v2)}")
-
-        optim2 = AdamW(filter(lambda p:p.requires_grad,pllama.parameters()), lr=1e-4, weight_decay=1e-3)
-        sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(optim2, T_max=EP_LLM)
-        crit2 = nn.MSELoss()
-        best_v2 = float("inf"); pat2 = 0; best_path = os.path.join(out_dir, "pllama_best.pt")
-
-        # Trainable-only state dict: base Llama is FROZEN, so only LoRA
-        # adapters + wrapper layers need saving. Saving the full quantized
-        # state_dict breaks resume (bitsandbytes internals: absmax/quant_state).
-        def _trainable_sd(model):
-            tr = {n for n, p in model.named_parameters() if p.requires_grad}
-            return {k: v for k, v in model.state_dict().items() if k in tr}
-
-        # Resume from best checkpoint if a previous run was time-limited
-        start_ep = 0
-        if os.path.exists(best_path):
-            try:
-                ck = torch.load(best_path, weights_only=True)
-                ck_model = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
-                tr_names = {n for n, p in pllama.named_parameters() if p.requires_grad}
-                filtered = {k: v for k, v in ck_model.items() if k in tr_names}
-                if not filtered:
-                    raise RuntimeError("no trainable keys matched")
-                pllama.load_state_dict(filtered, strict=False)
-                if isinstance(ck, dict) and "epoch" in ck:
-                    start_ep = int(ck.get("epoch", -1)) + 1
-                    best_v2 = float(ck.get("best_val", float("inf")))
-                    log._log(f"RESUMED from {best_path}: epoch {start_ep}, best val {best_v2:.6f}")
-                else:
-                    log._log(f"RESUMED weights from {best_path} (legacy format, epoch unknown)")
-            except Exception as e:
-                log._log(f"Resume failed ({str(e)[:200]}); training from scratch")
-                start_ep = 0
-
-        for ep in range(start_ep, EP_LLM):
-            pllama.train(); tr2=0.0
-            for x,y in t2:
-                x,y=x.to(device),y.to(device); optim2.zero_grad()
-                loss=crit2(pllama(x),y); loss.backward()
-                torch.nn.utils.clip_grad_norm_(pllama.parameters(),1.0); optim2.step(); tr2+=loss.item()
-            tr2/=len(t2)
-            pllama.eval(); v2_l=0.0
-            with torch.no_grad():
-                for x,y in v2: v2_l+=crit2(pllama(x.to(device)),y.to(device)).item()
-            v2_l/=len(v2); sched2.step()
-            improved=v2_l<best_v2
-            if improved:
-                best_v2=v2_l; pat2=0
-                _atomic_save({"epoch": ep, "model": _trainable_sd(pllama), "best_val": best_v2,
-                              "n_feat": X_train_s.shape[1],
-                              "feature_cols_sha": CURRENT_FEATURE_COLS_SHA}, best_path)
-            else: pat2+=1
-            log._log(f"LLAMA Ep {ep+1:3d} Tr {tr2:.6f} Val {v2_l:.6f} RMSE {math.sqrt(v2_l):.4f} {'*BEST*' if improved else ''}")
-            if (ep+1)>=MIN_LLM and pat2>=PAT_LLM:
-                log._log(f"Llama early stop @{ep+1} (min {MIN_LLM} reached, patience {PAT_LLM} exhausted)")
-                break
-            clear_memory()
-
-        ck_best = torch.load(best_path, weights_only=True)
-        ck_best = ck_best["model"] if isinstance(ck_best, dict) and "model" in ck_best else ck_best
-        tr_names = {n for n, p in pllama.named_parameters() if p.requires_grad}
-        pllama.load_state_dict({k: v for k, v in ck_best.items() if k in tr_names}, strict=False)
-        pllama.eval()
-        preds2,acts2=[],[]
-        with torch.no_grad():
-            for x,y in te2: preds2.extend(pllama(x.to(device)).cpu().numpy()); acts2.extend(y.numpy())
-        preds2=np.array(preds2); acts2=np.array(acts2)
-
-        # Physics correction with raw peak period/depth per window (vectorized)
-        preds2_c, viol = physics_correct(preds2,
-                                         peak_period=te_meta["wppe"],
-                                         depth=te_meta["depth"],
-                                         whth_current=te_meta["whth_current"])
-        n_viol = int(np.asarray(viol).sum())
-        rmse=np.sqrt(mean_squared_error(acts2,preds2_c)); r2=r2_score(acts2,preds2_c)
-        per_station = _per_station_metrics(te_meta["station"], acts2, preds2_c)
-        log._log(f"LLAMA: RMSE={rmse:.4f}m R2={r2:.4f} ({n_viol} physics corrections / {len(preds2)} windows)")
-        if preds_path:
-            pd.DataFrame({
-                "TIME": te_meta["time"], "station": te_meta["station"],
-                "WHTH_pred_raw": preds2, "WHTH_pred_corrected": preds2_c,
-                "n_violations": viol, "WHTH_actual": acts2,
-            }).to_csv(preds_path, index=False)
-            log._log(f"Test predictions saved: {preds_path}")
-        clear_memory()
-        return rmse, r2, per_station
-
-    except Exception as e:
-        log._log(f"Llama FAILED: {e}")
-        # Print the chained root cause (transformers wraps errors)
-        cause = e.__cause__ or e.__context__
-        if cause is not None:
-            log._log(f"  Root cause: {type(cause).__name__}: {cause}")
-        return float("nan"), float("nan"), {}
-
-# =============================================================================
-# PREDICT MODE
-# =============================================================================
-
-def run_predict(args, LOG, ckpt_dir, device):
-    """Load a trained model + scaler and produce forecasts for --input.
-
-    Artifacts expected in ckpt_dir: scaler.pkl, feature_cols.json and the
-    model file for --model (fpt_best.pt / gbr_model.pkl / pllama_best.pt).
-    Output: predictions.csv in --output.
-    """
-    if args.model not in ("fpt", "gbr", "llama"):
-        LOG._log(f"FATAL: predict mode requires --model fpt|gbr|llama (got '{args.model}')")
-        sys.exit(1)
-
-    scaler_path = os.path.join(ckpt_dir, "scaler.pkl")
-    cols_path   = os.path.join(ckpt_dir, "feature_cols.json")
-    model_files = {"fpt":   os.path.join(ckpt_dir, "fpt_best.pt"),
-                   "gbr":   os.path.join(ckpt_dir, "gbr_model.pkl"),
-                   "llama": os.path.join(ckpt_dir, "pllama_best.pt")}
-    for p in (scaler_path, cols_path, model_files[args.model]):
-        if not os.path.exists(p):
-            LOG._log(f"FATAL: missing artifact {p} (run train mode first)")
-            sys.exit(1)
-
-    df, load_stats = load_and_impute(args.input, LOG, station_filter=args.station,
-                                     no_impute=args.no_impute,
-                                     impute_max_gap=args.impute_max_gap,
-                                     no_qc_filter=args.no_qc_filter)
-    feats_df, feat_cols_live, whth_ref, blocks = engineer_features(df, LOG)
-
-    with open(cols_path) as f:
-        saved_cols = json.load(f)
-    if saved_cols != feat_cols_live:
-        extra   = sorted(set(feat_cols_live) - set(saved_cols))
-        missing = sorted(set(saved_cols) - set(feat_cols_live))
-        LOG._log(f"FATAL: feature column mismatch vs {cols_path}")
-        LOG._log(f"  extra in data:   {extra}")
-        LOG._log(f"  missing in data: {missing}")
-        LOG._log(f"  saved: {len(saved_cols)} cols, data: {len(feat_cols_live)} cols")
-        sys.exit(1)
-    feat_cols = saved_cols
-    n_feat = len(feat_cols)
-    global CURRENT_FEATURE_COLS_SHA
-    CURRENT_FEATURE_COLS_SHA = _feature_cols_sha(feat_cols)
-
-    # D5: validate checkpoint metadata before the confusing shape errors
-    def _check_ckpt_meta(meta_dict, what):
-        if not isinstance(meta_dict, dict):
-            return  # legacy format without metadata — shape check still applies below
-        sha = meta_dict.get("feature_cols_sha")
-        nf = meta_dict.get("n_feat")
-        if sha and sha != CURRENT_FEATURE_COLS_SHA:
-            LOG._log(f"FATAL: {what} was trained on a different feature set "
-                     f"(sha {sha} vs current {CURRENT_FEATURE_COLS_SHA})")
-            sys.exit(1)
-        if nf is not None and int(nf) != n_feat:
-            LOG._log(f"FATAL: {what} expects {int(nf)} features but data has {n_feat}")
-            sys.exit(1)
-
-    scaler = joblib.load(scaler_path)
-    if getattr(scaler, "n_features_in_", n_feat) != n_feat:
-        LOG._log(f"FATAL: scaler expects {scaler.n_features_in_} features but feature_cols.json has {n_feat}")
-        sys.exit(1)
-
-    X_all = feats_df[feat_cols].values.astype(np.float32)
-    X_s = scaler.transform(X_all)
-    y_placeholder = feats_df["WHTH_target"].values.astype(np.float32)
-
-    starts = valid_window_starts(blocks, 0, len(X_all), feats_df.index)
-    if len(starts) == 0:
-        LOG._log("FATAL: no valid prediction windows (data too short?)")
-        sys.exit(1)
-    # D2: --predict-from keeps only windows whose forecast time is on/after the
-    # cutoff (operational rolling forecasts without re-featurizing a time range)
-    if args.predict_from:
-        cutoff = pd.Timestamp(args.predict_from)
-        forecast_times = feats_df.index[starts + SEQ_LEN + STEPS_AHEAD - 1]
-        keep = forecast_times >= cutoff
-        LOG._log(f"Predict-from {cutoff}: keeping {int(keep.sum()):,} of {len(starts):,} windows")
-        starts = starts[keep]
-        if len(starts) == 0:
-            LOG._log("FATAL: --predict-from leaves no windows")
-            sys.exit(1)
-    te_meta = build_te_meta(feats_df, whth_ref, starts + SEQ_LEN - 1, starts + SEQ_LEN)
-    LOG._log(f"Predict: {len(starts):,} windows across {len(blocks)} station block(s) "
-             f"(rows not in any window act as context/warm-up only)")
-
-    if args.model == "gbr":
-        loaded = joblib.load(model_files["gbr"])
-        _check_ckpt_meta(loaded, "gbr_model.pkl")
-        gbr = loaded["model"] if isinstance(loaded, dict) and "model" in loaded else loaded
-        raw = gbr.predict(X_s[starts + SEQ_LEN - 1]).astype(float)
-    elif args.model == "fpt":
-        model = FastPatchTransformer(n_feat).to(device)
-        ck = torch.load(model_files["fpt"], weights_only=True)
-        _check_ckpt_meta(ck, "fpt_best.pt")
-        model.load_state_dict(ck["model"] if isinstance(ck, dict) and "model" in ck else ck)
-        model.eval()
-        te_ds = SeqDataset(X_s, y_placeholder, valid=starts)
-        te_ldr = DataLoader(te_ds, 128, shuffle=False)
-        raw = []
-        with torch.no_grad():
-            for x, _ in te_ldr: raw.extend(model(x.to(device)).cpu().numpy())
-        raw = np.array(raw)
-    else:  # llama
-        pllama = build_pllama(n_feat, args.hf_token, device, LOG)
-        ck = torch.load(model_files["llama"], weights_only=True)
-        _check_ckpt_meta(ck, "pllama_best.pt")
-        ck_model = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
-        tr_names = {n for n, p in pllama.named_parameters() if p.requires_grad}
-        pllama.load_state_dict({k: v for k, v in ck_model.items() if k in tr_names}, strict=False)
-        pllama.eval()
-        te_ds = SeqDataset(X_s, y_placeholder, valid=starts)
-        te_ldr = DataLoader(te_ds, 4, shuffle=False)
-        raw = []
-        with torch.no_grad():
-            for x, _ in te_ldr: raw.extend(pllama(x.to(device)).cpu().numpy())
-        raw = np.array(raw)
-
-    preds_c, viol = physics_correct(np.asarray(raw, dtype=float),
-                                    peak_period=te_meta["wppe"],
-                                    depth=te_meta["depth"],
-                                    whth_current=te_meta["whth_current"])
-    n_viol = list(np.asarray(viol))
-
-    out = pd.DataFrame({
-        "TIME": feats_df.index[starts + SEQ_LEN + STEPS_AHEAD - 1],
-        "station": te_meta["station"],
-        "LATITUDE": feats_df["LATITUDE"].iloc[starts + SEQ_LEN - 1].to_numpy(),
-        "LONGITUDE": feats_df["LONGITUDE"].iloc[starts + SEQ_LEN - 1].to_numpy(),
-        "DEPTH": feats_df["DEPTH"].iloc[starts + SEQ_LEN - 1].to_numpy(),
-        "WHTH_pred_raw": np.asarray(raw, dtype=float),
-        "WHTH_pred_corrected": preds_c,
-        "n_violations": n_viol,
-    })
-    out.to_csv(os.path.join(args.output, "predictions.csv"), index=False)
-    LOG._log(f"Predictions saved: {os.path.join(args.output, 'predictions.csv')} "
-             f"({len(out):,} forecasts, {sum(n_viol)} physics corrections "
-             f"= {100*sum(n_viol)/max(1, len(n_viol)):.1f}%)")
-    LOG._log(f"Predict session complete [{LOG.elapsed()}]")
-
-# =============================================================================
-# MAIN
+# MAIN — data prep + persistence baseline only (training lives in the driver)
 # =============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="WHTH Prediction Pipeline for Bunya HPC")
+    parser = argparse.ArgumentParser(description="WHTH data pipeline (data prep + baselines)")
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--checkpoint_dir", default=None)
-    parser.add_argument("--mode", default="train", choices=["train", "predict"])
-    parser.add_argument("--model", default="all", choices=["all","fpt","gbr","llama"],
-                        help="train: all|fpt|gbr|llama; predict: fpt|gbr|llama (no 'all')")
     parser.add_argument("--station", default=None,
-                        help="optional single-mooring filter: 'LAT LON [DEPTH]' (e.g. '-19.3 147.62 28'; DEPTH is ignored)")
+                        help="optional single-mooring filter: 'LAT LON [DEPTH]' (DEPTH is ignored)")
     parser.add_argument("--no-impute", action="store_true",
                         help="disable short-gap imputation entirely")
     parser.add_argument("--impute-max-gap", type=int, default=IMPUTE_MAX_GAP_BINS,
                         help=f"max empty 2h-bin gap to impute (default {IMPUTE_MAX_GAP_BINS} = 24 h)")
     parser.add_argument("--no-qc-filter", action="store_true",
                         help="keep rows with WHTH_quality_control in {2,3,4} (default: drop them)")
-    parser.add_argument("--epochs", type=int, default=80)
-    parser.add_argument("--batch_size", type=int, default=128)
-    parser.add_argument("--llama_batch_size", type=int, default=4)
     parser.add_argument("--seed", type=int, default=SEED, help="training RNG seed")
     parser.add_argument("--config", default=None,
-                        help="optional JSON config; keys: epochs, batch_size, llama_batch_size, "
-                             "impute_max_gap, seed, split [train,val,test], buffer. CLI wins.")
-    parser.add_argument("--predict-from", default=None,
-                        help="predict mode only: keep windows whose forecast time >= this ISO timestamp")
-    parser.add_argument("--hf_token", default=None)
+                        help="optional JSON config; keys: impute_max_gap, seed, split, buffer")
     args = parser.parse_args()
 
     os.makedirs(args.output, exist_ok=True)
-    ckpt_dir = args.checkpoint_dir or os.path.join(args.output, "checkpoints")
-    os.makedirs(ckpt_dir, exist_ok=True)
-
     LOG = Logger(os.path.join(args.output, "pipeline.log"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    LOG._log(f"Device: {device}")
-    LOG._log(f"Mode: {args.mode} | Model: {args.model} | Station filter: {args.station or 'all'}")
+    LOG._log(f"Device: {device} | Station filter: {args.station or 'all'}")
     if torch.cuda.is_available():
         LOG._log(f"GPU: {torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB)")
 
-    # M3: optional JSON config overlay — config provides defaults, CLI wins
-    # (a key is applied only if its CLI value still equals the parser default).
+    # M3: optional JSON config overlay
     cfg = {}
-    cli_defaults = {"epochs": 80, "batch_size": 128, "llama_batch_size": 4,
-                    "impute_max_gap": IMPUTE_MAX_GAP_BINS, "seed": SEED}
+    cli_defaults = {"impute_max_gap": IMPUTE_MAX_GAP_BINS, "seed": SEED}
     if args.config:
         with open(args.config) as f:
             cfg = json.load(f)
@@ -1123,18 +570,10 @@ def main():
             if k in cli_defaults and getattr(args, k) == cli_defaults[k]:
                 setattr(args, k, v)
                 LOG._log(f"Config override: {k} = {v}")
-        for k in cfg:
-            if k not in cli_defaults and k not in ("split", "buffer"):
-                LOG._log(f"WARNING: unknown config key ignored: {k}")
         LOG._log(f"Config file: {args.config}")
 
-    # R5: seed training RNGs (imputation keeps its own fixed seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-
-    if args.mode == "predict":
-        run_predict(args, LOG, ckpt_dir, device)
-        return
 
     # 1. Load & impute
     df, load_stats = load_and_impute(args.input, LOG, station_filter=args.station,
@@ -1169,11 +608,11 @@ def main():
     X_test_s  = scaler.transform(X_test)
     LOG._log(f"Train: {len(X_train_s):,} Val: {len(X_val_s):,} Test: {len(X_test_s):,}")
 
-    # Save artifacts for predict mode
-    joblib.dump(scaler, os.path.join(ckpt_dir, "scaler.pkl"))
-    with open(os.path.join(ckpt_dir, "feature_cols.json"), "w") as f:
+    # Save artifacts (the driver re-reads these for its cached prep)
+    joblib.dump(scaler, os.path.join(args.output, "scaler.pkl"))
+    with open(os.path.join(args.output, "feature_cols.json"), "w") as f:
         json.dump(feat_cols, f, indent=2)
-    LOG._log(f"Artifacts saved: scaler.pkl, feature_cols.json -> {ckpt_dir}")
+    LOG._log(f"Artifacts saved: scaler.pkl, feature_cols.json -> {args.output}")
 
     # Station-aware, time-contiguous window starts (local to each split slice)
     tr_starts = valid_window_starts(blocks, 0, s80, feats_df.index)
@@ -1196,10 +635,8 @@ def main():
         LOG._log(f"Window contiguity check: {len(w_steps):,} steps, max gap {np.nanmax(w_steps):.1f} h "
                  f"(limit {WINDOW_MAX_STEP_H} h) — {'OK' if np.nanmax(w_steps) <= WINDOW_MAX_STEP_H else 'VIOLATED'}")
 
-    # Physics/eval metadata (windows for FPT/Llama, rows for GBR)
-    te_meta_win  = build_te_meta(feats_df, whth_ref, te_starts_g + SEQ_LEN - 1, te_starts_g + SEQ_LEN)
-    row_pos = np.arange(s90+buffer, N)
-    te_meta_rows = build_te_meta(feats_df, whth_ref, row_pos, row_pos)
+    # Physics/eval metadata (window-based)
+    te_meta_win = build_te_meta(feats_df, whth_ref, te_starts_g + SEQ_LEN - 1, te_starts_g + SEQ_LEN)
 
     # D1: record which mooring blocks contribute to each split
     split_by_mooring = {}
@@ -1217,54 +654,13 @@ def main():
     LOG._log(f"Persistence: RMSE={rmse_p:.4f}m R2={r2_p:.4f}")
     per_station_p = _per_station_metrics(te_meta_win["station"], aa, pp)
 
-    results = {"Persistence": (rmse_p, r2_p)}
+    results = {"Persistence": {"rmse": float(rmse_p), "r2": float(r2_p)}}
     per_station = {lab: {"Persistence": v} for lab, v in per_station_p.items()}
 
-    # 4. Train models
-    fpt_hist = None
-    if args.model in ("all", "fpt"):
-        rmse, r2, hist, ps = train_fpt(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
-                                       device, ckpt_dir, LOG, te_meta_win,
-                                       epochs=args.epochs, batch_size=args.batch_size,
-                                       tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts,
-                                       preds_path=os.path.join(args.output, "predictions_FastPatchTransformer.csv"))
-        results["FastPatchTransformer"] = (rmse, r2)
-        # M5: the training history is now recorded instead of discarded
-        fpt_hist = {"train": [float(x) for x in hist["train"]],
-                    "val": [float(x) for x in hist["val"]],
-                    "lr": [float(x) for x in hist.get("lr", [])]}
-        for lab, v in ps.items(): per_station.setdefault(lab, {})["FastPatchTransformer"] = v
-
-    if args.model in ("all", "gbr"):
-        rmse, r2, ps = train_gbr(X_train_s, y_train, X_test_s, y_test, feat_cols,
-                                 ckpt_dir, LOG, te_meta_rows, te_starts=te_starts,
-                                 preds_path=os.path.join(args.output, "predictions_GradientBoosting.csv"))
-        results["GradientBoosting"] = (rmse, r2)
-        for lab, v in ps.items(): per_station.setdefault(lab, {})["GradientBoosting"] = v
-
-    if args.model in ("all", "llama"):
-        rmse, r2, ps = train_llama(X_train_s, y_train, X_val_s, y_val, X_test_s, y_test,
-                                   device, ckpt_dir, args.hf_token, LOG, te_meta_win,
-                                   epochs=args.epochs, batch_size=args.llama_batch_size,
-                                   tr_starts=tr_starts, va_starts=va_starts, te_starts=te_starts,
-                                   preds_path=os.path.join(args.output, "predictions_Llama-3.1-8B+LoRA.csv"))
-        if not np.isnan(rmse):
-            results["Llama-3.1-8B+LoRA"] = (rmse, r2)
-            for lab, v in ps.items(): per_station.setdefault(lab, {})["Llama-3.1-8B+LoRA"] = v
-
-    # 5. Save results
-    LOG._log("="*60)
-    LOG._log("FINAL RESULTS")
-    LOG._log("="*60)
-    for name, (rmse, r2) in results.items():
-        LOG._log(f"  {name:30s} RMSE={rmse:.4f}m R2={r2:.4f}")
-
-    out_results = {k: {"rmse": float(v[0]), "r2": float(v[1])} for k, v in results.items()}
-    out_results["per_station"] = {
-        lab: {m: {"n": v["n"], "rmse": v["rmse"], "r2": v["r2"]} for m, v in ms.items()}
-        for lab, ms in per_station.items()}
+    out_results = dict(results)
+    out_results["per_station"] = per_station
     out_results["config"] = {
-        "mode": "train", "model": args.model,
+        "mode": "data-prep",
         "station_filter": args.station or "all",
         "stations": len(blocks), "n_features": len(feat_cols),
         "n_train": int(len(X_train_s)), "n_val": int(len(X_val_s)), "n_test": int(len(X_test_s)),
@@ -1276,16 +672,13 @@ def main():
         "moorings_in_data": int(load_stats["n_stations"]),
         "impute_max_gap_bins": int(args.impute_max_gap),
         "seed": int(args.seed),
-        "epochs": int(args.epochs),
-        "batch_size": int(args.batch_size),
-        "llama_batch_size": int(args.llama_batch_size),
         "split": [float(x) for x in split_f],
         "buffer": int(buffer),
         "train_start": str(feats_df.index[0]),
         "train_end": str(feats_df.index[s80-1]),
         "val_end": str(feats_df.index[s90-1]),
         "split_by_mooring": split_by_mooring,
-        "fpt_history": fpt_hist,
+        "note": "model training lives in outputs/runs/ (run_experiments.py + config/experiments.yaml)",
     }
     with open(os.path.join(args.output, "results.json"), "w") as f:
         json.dump(out_results, f, indent=2)

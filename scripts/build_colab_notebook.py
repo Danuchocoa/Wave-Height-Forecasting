@@ -648,7 +648,7 @@ def build(args):
     out_path = args.out
     if out_path is None:
         out_path = (REPO / "dist" / "IMOS_pipeline_colab.ipynb") if args.personal \
-            else (REPO / "IMOS_pipeline_colab.ipynb")
+            else (REPO / "notebooks" / "IMOS_pipeline_colab.ipynb")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     nbf.write(nb, str(out_path))
